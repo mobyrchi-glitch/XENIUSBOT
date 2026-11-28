@@ -1,0 +1,28 @@
+{
+  "name": "xenius-ai-bot",
+  "version": "6.0.0-wip",
+  "description": "Xenius AI - Next-Gen Multi-Variant WhatsApp Bot (Cyber Neon Violet Edition)",
+  "main": "index.js",
+  "scripts": {
+    "start": "node scripts/termux-patch.js && node index.js",
+    "patch": "node scripts/termux-patch.js",
+    "clean-session": "rm -rf session/* && mkdir -p session",
+    "audit": "node scripts/audit.js",
+    "selftest": "node scripts/selftest.js"
+  },
+  "author": "ARYA FIRMANSYAH",
+  "license": "MIT",
+  "dependencies": {
+    "@whiskeysockets/baileys": "^6.7.9",
+    "awesome-phonenumber": "^6.10.0",
+    "axios": "^1.7.7",
+    "chalk": "^4.1.2",
+    "fs-extra": "^11.2.0",
+    "jimp": "^0.22.12",
+    "moment-timezone": "^0.5.46",
+    "node-fetch": "^2.7.0",
+    "pino": "^9.4.0",
+    "qrcode-terminal": "^0.12.0",
+    "qrcode": "^1.5.4"
+  }
+}

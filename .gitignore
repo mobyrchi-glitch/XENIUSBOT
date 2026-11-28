@@ -1,0 +1,17 @@
+# Sesi WhatsApp (JANGAN PERNAH DI-PUSH)
+xenius_python.sqlite3*
+*.sqlite*
+*.db
+session/
+session_backup*/
+
+# Dependensi & Cache
+node_modules/
+__pycache__/
+*.pyc
+.npm/
+
+# File Sementara & Backup
+temp/
+*.zip
+.env
