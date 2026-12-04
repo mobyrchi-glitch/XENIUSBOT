@@ -38,8 +38,50 @@ const server = http.createServer(async (req, res) => {
       const replies = [];
       const botNumber = (config.pairingNumber || config.ownerNumber?.[0] || '').replace(/\D/g, '');
 
+      const buildParticipants = () => {
+        const list = Array.isArray(data.participants)
+          ? data.participants.map((p) => ({
+              id: p.id || p.lid || p.jid,
+              jid: p.jid || "",
+              lid: p.lid || "",
+              admin: p.admin || (p.isAdmin ? "admin" : null),
+            }))
+          : [];
+        if (data.sender && !list.some((p) => p.id === data.sender || p.jid === data.sender || p.lid === data.sender)) {
+          list.push({
+            id: data.sender,
+            jid: data.sender.endsWith("@s.whatsapp.net") ? data.sender : "",
+            lid: data.sender.endsWith("@lid") ? data.sender : "",
+            admin: data.isAdmin ? "admin" : null,
+          });
+        }
+        for (const p of list) {
+          if (p.id === data.sender || p.jid === data.sender || p.lid === data.sender) {
+            if (data.sender) p.id = data.sender;
+            if (data.isAdmin) p.admin = p.admin || "admin";
+          }
+          if (
+            (data.botJid && (p.id === data.botJid || p.jid === data.botJid)) ||
+            (data.botLid && (p.id === data.botLid || p.lid === data.botLid))
+          ) {
+            if (data.isBotAdmin) p.admin = p.admin || "admin";
+          }
+        }
+        if (data.isBotAdmin) {
+          for (const bId of [data.botJid, data.botLid].filter(Boolean)) {
+            if (!list.some((p) => p.id === bId)) {
+              list.push({ id: bId, jid: bId.endsWith("@s.whatsapp.net") ? bId : "", lid: bId.endsWith("@lid") ? bId : "", admin: "admin" });
+            }
+          }
+        }
+        return list;
+      };
+
       const fakeSock = {
-        user: { id: `${botNumber}@s.whatsapp.net` },
+        user: {
+          id: data.botJid || `${botNumber}@s.whatsapp.net`,
+          lid: data.botLid || ""
+        },
         sendMessage: async (jid, content) => {
           const item = serializeContent(content);
           if (item) replies.push({ jid: jid || data.chat, ...item });
@@ -47,8 +89,18 @@ const server = http.createServer(async (req, res) => {
         },
         sendPresenceUpdate: async () => {},
         readMessages: async () => {},
-        groupMetadata: async (jid) => ({ id: jid, subject: 'Group', participants: [] }),
-        groupFetchAllParticipating: async () => ({})
+        groupMetadata: async (jid) => ({
+          id: jid || data.chat,
+          subject: "Group",
+          participants: buildParticipants()
+        }),
+        groupFetchAllParticipating: async () => ({
+          [data.chat]: {
+            id: data.chat,
+            subject: "Group",
+            participants: buildParticipants()
+          }
+        })
       };
 
       const fakeMsg = {
