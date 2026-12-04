@@ -14,11 +14,28 @@ function unescapeUrl(raw) {
     .replace(/&amp;/g, '&');
 }
 
+async function safeJson(res) {
+  const text = await res.text();
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) {
+    throw new Error(`Respon bukan JSON (HTTP ${res.status})`);
+  }
+  return JSON.parse(trimmed);
+}
+
 async function fetchBuffer(url, extraHeaders = {}) {
-  const res = await fetch(url, {
+  let res = await fetch(url, {
     headers: { 'User-Agent': UA, ...extraHeaders },
     redirect: 'follow'
   });
+  if (res.status === 403 && extraHeaders.Referer) {
+    const retryHeaders = { ...extraHeaders };
+    delete retryHeaders.Referer;
+    res = await fetch(url, {
+      headers: { 'User-Agent': MOBILE_UA, ...retryHeaders },
+      redirect: 'follow'
+    });
+  }
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const len = Number(res.headers.get('content-length') || 0);
   if (len && len > MAX_BYTES) throw new Error('Ukuran file melebihi 60 MB.');
@@ -36,11 +53,12 @@ async function downloadTikwm(url) {
     method: 'POST',
     headers: {
       'User-Agent': UA,
+      'Accept': 'application/json',
       'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8'
     },
     body
   });
-  const json = await res.json();
+  const json = await safeJson(res);
   if (json.code !== 0 || !json.data) {
     throw new Error(json.msg || 'Video tidak ditemukan atau akun bersifat privat.');
   }
@@ -48,7 +66,7 @@ async function downloadTikwm(url) {
 }
 
 function extractDouyinIdFromStr(str) {
-  const m = String(str || '').match(/(?:\/(?:video|note|slides)\/|[?&](?:modal_id|aweme_id)=)(\d{15,22})/i);
+  const m = String(str || '').match(/(?:\/(?:video|note|slides)\/|[?&](?:modal_id|aweme_id|item_ids)=|"aweme_id"\s*:\s*")(\d{15,22})/i);
   return m ? m[1] : '';
 }
 
@@ -57,7 +75,7 @@ async function resolveDouyinId(url) {
   if (direct) return direct;
 
   let current = url;
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 8; i++) {
     const res = await fetch(current, {
       headers: { 'User-Agent': MOBILE_UA, 'Accept': 'text/html,*/*' },
       redirect: 'manual'
@@ -75,6 +93,46 @@ async function resolveDouyinId(url) {
   return '';
 }
 
+function extractBalancedJson(html, marker) {
+  const idx = html.indexOf(marker);
+  if (idx === -1) return null;
+  const start = html.indexOf('{', idx + marker.length);
+  if (start === -1) return null;
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = start; i < html.length; i++) {
+    const ch = html[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0) {
+        try {
+          return JSON.parse(html.slice(start, i + 1));
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
 function findItemInRouterData(obj) {
   if (!obj || typeof obj !== 'object') return null;
   if (Array.isArray(obj.item_list) && obj.item_list[0]) return obj.item_list[0];
@@ -89,7 +147,96 @@ async function downloadDouyin(rawUrl) {
   const id = await resolveDouyinId(rawUrl);
   const canonicalUrl = id ? `https://www.douyin.com/video/${id}` : rawUrl;
 
-  // Lapis 1: TikWM dengan URL canonical (www.douyin.com/video/<id>)
+  // Lapis 1: Ekstrak langsung dari halaman share mobile Douyin (iesdouyin & m.douyin)
+  if (id) {
+    const shareTargets = [
+      `https://www.iesdouyin.com/share/video/${id}/`,
+      `https://m.douyin.com/share/video/${id}`
+    ];
+    for (const target of shareTargets) {
+      try {
+        const shareRes = await fetch(target, {
+          headers: { 'User-Agent': MOBILE_UA, 'Accept': 'text/html' },
+          redirect: 'follow'
+        });
+        const html = await shareRes.text();
+        const routerData = extractBalancedJson(html, 'window._ROUTER_DATA');
+        const item = findItemInRouterData(routerData);
+
+        if (item) {
+          const author = item.author?.nickname || '-';
+          const title = item.desc || '-';
+          if (Array.isArray(item.images) && item.images.length) {
+            const imgs = item.images
+              .map(im => im?.url_list?.[im.url_list.length - 1] || im?.url_list?.[0])
+              .filter(Boolean);
+            if (imgs.length) return { author, title, images: imgs, videoUrl: '', headers: { 'User-Agent': MOBILE_UA } };
+          }
+          const rawPlayList = item.video?.play_addr?.url_list || [];
+          const directPlay = rawPlayList.find(u => u && !u.includes('playwm')) || rawPlayList[0];
+          if (directPlay) {
+            return {
+              author,
+              title,
+              images: [],
+              videoUrl: directPlay.replace('/playwm/', '/play/'),
+              headers: { 'User-Agent': MOBILE_UA }
+            };
+          }
+          const uri = item.video?.play_addr?.uri;
+          if (uri) {
+            return {
+              author,
+              title,
+              images: [],
+              videoUrl: `https://aweme.snssdk.com/aweme/v1/play/?video_id=${encodeURIComponent(uri)}&ratio=1080p&line=0`,
+              headers: { 'User-Agent': MOBILE_UA }
+            };
+          }
+        }
+
+        const uriFallback = html.match(/"play_addr"\s*:\s*\{[^}]*"uri"\s*:\s*"([^"]+)"/);
+        if (uriFallback) {
+          return {
+            author: '-',
+            title: '-',
+            images: [],
+            videoUrl: `https://aweme.snssdk.com/aweme/v1/play/?video_id=${encodeURIComponent(uriFallback[1])}&ratio=1080p&line=0`,
+            headers: { 'User-Agent': MOBILE_UA }
+          };
+        }
+      } catch (_) {}
+    }
+  }
+
+  // Lapis 2: TiklyDown JSON API
+  try {
+    const tdRes = await fetch(`https://api.tiklydown.eu.org/api/download?url=${encodeURIComponent(canonicalUrl)}`, {
+      headers: { 'User-Agent': UA, 'Accept': 'application/json' }
+    });
+    const td = await safeJson(tdRes);
+    const vid = td?.video?.noWatermark || td?.video?.watermark;
+    if (vid) {
+      return {
+        author: td?.author?.name || '-',
+        title: td?.title || '-',
+        images: [],
+        videoUrl: vid,
+        headers: {}
+      };
+    }
+    if (Array.isArray(td?.images) && td.images.length) {
+      return {
+        author: td?.author?.name || '-',
+        title: td?.title || '-',
+        images: td.images.map(i => i.url || i).filter(Boolean),
+        videoUrl: '',
+        headers: {}
+      };
+    }
+  } catch (_) {}
+
+  // Lapis 3: TikWM dengan canonical URL
   try {
     const data = await downloadTikwm(canonicalUrl);
     return {
@@ -101,75 +248,32 @@ async function downloadDouyin(rawUrl) {
     };
   } catch (_) {}
 
-  // Lapis 2: Ekstrak langsung dari halaman share mobile iesdouyin.com
-  if (id) {
-    try {
-      const shareRes = await fetch(`https://www.iesdouyin.com/share/video/${id}/`, {
-        headers: { 'User-Agent': MOBILE_UA, 'Accept': 'text/html' },
-        redirect: 'follow'
-      });
-      const html = await shareRes.text();
-      const routerMatch = html.match(/window\._ROUTER_DATA\s*=\s*(\{[\s\S]*?\})\s*;?\s*<\/script>/);
-      if (routerMatch) {
-        const parsed = JSON.parse(routerMatch[1]);
-        const item = findItemInRouterData(parsed);
-        if (item) {
-          const author = item.author?.nickname || '-';
-          const title = item.desc || '-';
-          if (Array.isArray(item.images) && item.images.length) {
-            const imgs = item.images
-              .map(im => im?.url_list?.[im.url_list.length - 1] || im?.url_list?.[0])
-              .filter(Boolean);
-            if (imgs.length) return { author, title, images: imgs, videoUrl: '', headers: {} };
-          }
-          const uri = item.video?.play_addr?.uri;
-          if (uri) {
-            return {
-              author,
-              title,
-              images: [],
-              videoUrl: `https://aweme.snssdk.com/aweme/v1/play/?video_id=${encodeURIComponent(uri)}&ratio=1080p&line=0`,
-              headers: { 'User-Agent': MOBILE_UA, 'Referer': 'https://www.iesdouyin.com/' }
-            };
-          }
-        }
-      }
-      const uriFallback = html.match(/"play_addr"\s*:\s*\{[^}]*"uri"\s*:\s*"([^"]+)"/);
-      if (uriFallback) {
-        return {
-          author: '-',
-          title: '-',
-          images: [],
-          videoUrl: `https://aweme.snssdk.com/aweme/v1/play/?video_id=${encodeURIComponent(uriFallback[1])}&ratio=1080p&line=0`,
-          headers: { 'User-Agent': MOBILE_UA, 'Referer': 'https://www.iesdouyin.com/' }
-        };
-      }
-    } catch (_) {}
-  }
+  // Lapis 4: LoveTik JSON API
+  try {
+    const ltRes = await fetch('https://lovetik.com/api/ajax/search', {
+      method: 'POST',
+      headers: {
+        'User-Agent': UA,
+        'Accept': 'application/json',
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8'
+      },
+      body: new URLSearchParams({ query: canonicalUrl })
+    });
+    const lt = await safeJson(ltRes);
+    const links = Array.isArray(lt?.links) ? lt.links : [];
+    const mp4 = links.find(l => l?.a && String(l.t || '').toLowerCase().includes('mp4')) || links[0];
+    if (mp4?.a) {
+      return {
+        author: lt.author || '-',
+        title: lt.desc || '-',
+        images: [],
+        videoUrl: mp4.a,
+        headers: {}
+      };
+    }
+  } catch (_) {}
 
-  // Lapis 3: Fallback SaveTik
-  const stRes = await fetch('https://savetik.co/api/ajaxSearch', {
-    method: 'POST',
-    headers: {
-      'User-Agent': UA,
-      'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-      'Origin': 'https://savetik.co',
-      'Referer': 'https://savetik.co/en'
-    },
-    body: new URLSearchParams({ q: canonicalUrl, lang: 'en' })
-  });
-  const stJson = await stRes.json();
-  const stHtml = stJson?.data || '';
-  const mp4Match = stHtml.match(/href="(https:\/\/[^"]+)"[^>]*>[^<]*Download MP4/i) || stHtml.match(/href="(https:\/\/[^"]+)"[^>]*class="[^"]*tik-button-dl/i);
-  if (!mp4Match) throw new Error('Video Douyin tidak ditemukan atau sedang dibatasi.');
-
-  return {
-    author: '-',
-    title: '-',
-    images: [],
-    videoUrl: unescapeUrl(mp4Match[1]),
-    headers: {}
-  };
+  throw new Error('Video Douyin tidak dapat diakses (pastikan video publik dan link masih aktif).');
 }
 
 async function downloadInstagram(url) {
@@ -193,13 +297,14 @@ async function downloadInstagram(url) {
     method: 'POST',
     headers: {
       'User-Agent': UA,
+      'Accept': 'application/json',
       'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
       'Origin': 'https://igdownloader.app',
       'Referer': 'https://igdownloader.app/'
     },
     body: new URLSearchParams({ q: url, t: 'media', lang: 'en' })
   });
-  const json = await res.json();
+  const json = await safeJson(res);
   const html = json?.data || '';
   const links = [...html.matchAll(/href="(https:\/\/[^"]+)"[^>]*class="[^"]*download-items__btn/gi)].map(m => unescapeUrl(m[1]));
   if (!links.length) throw new Error('Gagal mengambil media Instagram (pastikan akun publik).');
@@ -236,13 +341,14 @@ async function downloadFacebook(url) {
     method: 'POST',
     headers: {
       'User-Agent': UA,
+      'Accept': 'application/json',
       'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
       'Origin': 'https://fdownloader.net',
       'Referer': 'https://fdownloader.net/'
     },
     body: new URLSearchParams({ q: url, lang: 'en' })
   });
-  const json = await res.json();
+  const json = await safeJson(res);
   const html = json?.data || '';
   const mp4Match = html.match(/href="(https:\/\/[^"]+)"[^>]*download/i) || html.match(/href="(https:\/\/[^"]*fbcdn[^"]+)"/i);
   if (!mp4Match) throw new Error('Gagal mengambil video Facebook (pastikan video bersifat publik).');
@@ -278,7 +384,7 @@ async function searchPinterest(query) {
       'X-Requested-With': 'XMLHttpRequest'
     }
   });
-  const json = await res.json();
+  const json = await safeJson(res);
   const results = json?.resource_response?.data?.results || [];
   const valid = results.filter(x => x?.images?.orig?.url || x?.images?.['736x']?.url);
   if (!valid.length) throw new Error(`Tidak ditemukan hasil Pinterest untuk "${query}".`);
@@ -296,10 +402,11 @@ async function fetchPixivIllust(id) {
   const res = await fetch(`https://www.pixiv.net/ajax/illust/${id}`, {
     headers: {
       'User-Agent': UA,
+      'Accept': 'application/json',
       'Referer': 'https://www.pixiv.net/'
     }
   });
-  const json = await res.json();
+  const json = await safeJson(res);
   if (json.error || !json.body) throw new Error('Artwork Pixiv tidak ditemukan atau memerlukan login (R-18).');
   const b = json.body;
   const imgUrl = b.urls?.regular || b.urls?.original;
@@ -319,10 +426,11 @@ async function searchPixiv(query) {
   const res = await fetch(url, {
     headers: {
       'User-Agent': UA,
+      'Accept': 'application/json',
       'Referer': 'https://www.pixiv.net/'
     }
   });
-  const json = await res.json();
+  const json = await safeJson(res);
   const list = (json?.body?.illustManga?.data || []).filter(x => x && x.id && !x.isAdContainer);
   if (!list.length) throw new Error(`Tidak ditemukan ilustrasi Pixiv untuk "${query}".`);
 
