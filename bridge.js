@@ -38,43 +38,47 @@ const server = http.createServer(async (req, res) => {
       const replies = [];
       const botNumber = (config.pairingNumber || config.ownerNumber?.[0] || '').replace(/\D/g, '');
 
+      const callPyAction = async (payload) => {
+        const res = await fetch("http://127.0.0.1:8766/action", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok || json.ok === false) {
+          throw new Error(json.error || "Gagal menjalankan aksi grup di WhatsApp.");
+        }
+        return json;
+      };
+
       const buildParticipants = () => {
-        const list = Array.isArray(data.participants)
-          ? data.participants.map((p) => ({
-              id: p.id || p.lid || p.jid,
-              jid: p.jid || "",
-              lid: p.lid || "",
-              admin: p.admin || (p.isAdmin ? "admin" : null),
-            }))
-          : [];
-        if (data.sender && !list.some((p) => p.id === data.sender || p.jid === data.sender || p.lid === data.sender)) {
-          list.push({
-            id: data.sender,
-            jid: data.sender.endsWith("@s.whatsapp.net") ? data.sender : "",
-            lid: data.sender.endsWith("@lid") ? data.sender : "",
-            admin: data.isAdmin ? "admin" : null,
+        const map = new Map();
+        const upsert = (id, isAdm) => {
+          if (!id) return;
+          const prev = map.get(id);
+          map.set(id, {
+            id,
+            jid: id.endsWith("@s.whatsapp.net") ? id : (prev?.jid || ""),
+            lid: id.endsWith("@lid") ? id : (prev?.lid || ""),
+            admin: (isAdm || prev?.admin) ? "admin" : null,
           });
-        }
-        for (const p of list) {
-          if (p.id === data.sender || p.jid === data.sender || p.lid === data.sender) {
-            if (data.sender) p.id = data.sender;
-            if (data.isAdmin) p.admin = p.admin || "admin";
-          }
-          if (
-            (data.botJid && (p.id === data.botJid || p.jid === data.botJid)) ||
-            (data.botLid && (p.id === data.botLid || p.lid === data.botLid))
-          ) {
-            if (data.isBotAdmin) p.admin = p.admin || "admin";
+        };
+        if (Array.isArray(data.participants)) {
+          for (const p of data.participants) {
+            const isAdm = Boolean(p.admin || p.isAdmin);
+            for (const id of [p.id, p.jid, p.lid, ...(p.allIds || [])]) upsert(id, isAdm);
           }
         }
+        if (Array.isArray(data.adminIds)) {
+          for (const id of data.adminIds) upsert(id, true);
+        }
+        if (data.sender) upsert(data.sender, Boolean(data.isAdmin));
         if (data.isBotAdmin) {
-          for (const bId of [data.botJid, data.botLid].filter(Boolean)) {
-            if (!list.some((p) => p.id === bId)) {
-              list.push({ id: bId, jid: bId.endsWith("@s.whatsapp.net") ? bId : "", lid: bId.endsWith("@lid") ? bId : "", admin: "admin" });
-            }
-          }
+          upsert(`${botNumber}@s.whatsapp.net`, true);
+          upsert(data.botJid, true);
+          upsert(data.botLid, true);
         }
-        return list;
+        return [...map.values()];
       };
 
       const fakeSock = {
@@ -83,12 +87,30 @@ const server = http.createServer(async (req, res) => {
           lid: data.botLid || ""
         },
         sendMessage: async (jid, content) => {
+          if (content && typeof content === "object" && content.delete) {
+            await callPyAction({ action: "deleteMessage", jid: jid || data.chat, key: content.delete });
+            return { key: content.delete };
+          }
           const item = serializeContent(content);
           if (item) replies.push({ jid: jid || data.chat, ...item });
           return { key: { id: `py_${Date.now()}_${Math.random().toString(36).slice(2, 7)}` } };
         },
         sendPresenceUpdate: async () => {},
         readMessages: async () => {},
+        groupSettingUpdate: async (jid, setting) => callPyAction({ action: "groupSettingUpdate", jid, setting }),
+        groupParticipantsUpdate: async (jid, participants, operation) => callPyAction({ action: "groupParticipantsUpdate", jid, participants, operation }),
+        groupUpdateSubject: async (jid, subject) => callPyAction({ action: "groupUpdateSubject", jid, subject }),
+        groupUpdateDescription: async (jid, description) => callPyAction({ action: "groupUpdateDescription", jid, description }),
+        groupInviteCode: async (jid) => {
+          const r = await callPyAction({ action: "groupInviteCode", jid });
+          return r.code || "";
+        },
+        groupRevokeInvite: async (jid) => {
+          const r = await callPyAction({ action: "groupRevokeInvite", jid });
+          return r.code || "";
+        },
+        groupLeave: async (jid) => callPyAction({ action: "groupLeave", jid }),
+        groupToggleEphemeral: async () => {},
         groupMetadata: async (jid) => ({
           id: jid || data.chat,
           subject: "Group",

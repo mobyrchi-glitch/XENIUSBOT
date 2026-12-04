@@ -1,19 +1,25 @@
 import base64
+import json
 import os
 import sqlite3
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import requests
 from neonize.client import NewClient
-from neonize.events import ConnectedEv, MessageEv, event
+from neonize.events import ConnectedEv, MessageEv, StreamReplacedEv, event
+from neonize.utils.enum import ParticipantChange
 from neonize.utils.jid import build_jid
 
-PHONE_NUMBER = "6285182818193"  # Nomor WhatsApp bot (awali 62)
+PHONE_NUMBER = "6285182818193"
 BRIDGE_URL = "http://127.0.0.1:8765/msg"
+ACTION_PORT = 8766
 SESSION_DB = "/data/data/com.termux/files/home/xenius-bot/xenius_python.sqlite3"
 
 client = NewClient(SESSION_DB)
 sent_ids = set()
+group_cache = {}
+CACHE_TTL = 20
 
 
 def is_paired(db_path: str) -> bool:
@@ -37,8 +43,189 @@ def jid_to_str(jid) -> str:
 
 
 def parse_jid(jid_str: str):
-    user, _, server = jid_str.partition("@")
+    user, _, server = str(jid_str or "").partition("@")
     return build_jid(user, server or "s.whatsapp.net")
+
+
+def get_bot_ids(c: NewClient):
+    ids = set()
+    if PHONE_NUMBER:
+        ids.add(f"{PHONE_NUMBER}@s.whatsapp.net")
+    try:
+        me = c.get_me()
+        for attr in ("JID", "LID", "PhoneNumber"):
+            val = jid_to_str(getattr(me, attr, None))
+            if val:
+                ids.add(val)
+    except Exception:
+        pass
+    return ids
+
+
+def execute_wa_action(payload: dict):
+    act = payload.get("action")
+    jid_str = payload.get("jid", "")
+    target = parse_jid(jid_str)
+
+    if act == "groupSettingUpdate":
+        setting = payload.get("setting")
+        if setting == "announcement":
+            client.set_group_announce(target, True)
+        elif setting == "not_announcement":
+            client.set_group_announce(target, False)
+        elif setting == "locked":
+            client.set_group_locked(target, True)
+        elif setting == "unlocked":
+            client.set_group_locked(target, False)
+        return {"ok": True}
+
+    if act == "groupParticipantsUpdate":
+        op_map = {
+            "add": ParticipantChange.ADD,
+            "remove": ParticipantChange.REMOVE,
+            "promote": ParticipantChange.PROMOTE,
+            "demote": ParticipantChange.DEMOTE,
+        }
+        change = op_map.get(payload.get("operation"))
+        if not change:
+            raise ValueError(f"Operasi tidak dikenal: {payload.get('operation')}")
+        members = [parse_jid(p) for p in payload.get("participants", []) if p]
+        client.update_group_participants(target, members, change)
+        group_cache.pop(jid_str, None)
+        return {"ok": True}
+
+    if act == "groupUpdateSubject":
+        client.set_group_name(target, str(payload.get("subject", "")))
+        return {"ok": True}
+
+    if act == "groupUpdateDescription":
+        desc = str(payload.get("description", ""))
+        if hasattr(client, "set_group_description"):
+            client.set_group_description(target, desc)
+        else:
+            client.set_group_topic(target, "", "", desc)
+        return {"ok": True}
+
+    if act == "groupInviteCode":
+        link = client.get_group_invite_link(target, reset=False) or ""
+        code = link.replace("https://chat.whatsapp.com/", "").strip()
+        return {"ok": True, "code": code}
+
+    if act == "groupRevokeInvite":
+        link = client.get_group_invite_link(target, reset=True) or ""
+        code = link.replace("https://chat.whatsapp.com/", "").strip()
+        return {"ok": True, "code": code}
+
+    if act == "groupLeave":
+        client.leave_group(target)
+        return {"ok": True}
+
+    if act == "deleteMessage":
+        key = payload.get("key") or {}
+        msg_id = key.get("id", "")
+        sender_str = key.get("participant") or jid_str
+        if msg_id:
+            client.revoke_message(target, parse_jid(sender_str), msg_id)
+        return {"ok": True}
+
+    return {"ok": True}
+
+
+class ActionHandler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        raw = self.rfile.read(length).decode("utf-8") if length else "{}"
+        try:
+            payload = json.loads(raw)
+            res = execute_wa_action(payload)
+            body = json.dumps(res).encode("utf-8")
+            self.send_response(200)
+        except Exception as e:
+            print(f"[ACTION ERROR] {e}", flush=True)
+            body = json.dumps({"ok": False, "error": str(e)}).encode("utf-8")
+            self.send_response(500)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):
+        return
+
+
+def start_action_server():
+    srv = ThreadingHTTPServer(("127.0.0.1", ACTION_PORT), ActionHandler)
+    srv.serve_forever()
+
+
+def get_group_context(c: NewClient, chat_jid, chat_str: str, sender_ids: set, is_from_me: bool):
+    bot_ids = get_bot_ids(c)
+    bot_jid = next((x for x in bot_ids if x.endswith("@s.whatsapp.net")), f"{PHONE_NUMBER}@s.whatsapp.net")
+    bot_lid = next((x for x in bot_ids if x.endswith("@lid")), "")
+
+    if not chat_str.endswith("@g.us"):
+        return {
+            "isGroup": False,
+            "isAdmin": False,
+            "isBotAdmin": False,
+            "botJid": bot_jid,
+            "botLid": bot_lid,
+            "adminIds": [],
+            "participants": [],
+        }
+
+    now = time.time()
+    cached = group_cache.get(chat_str)
+    if cached and (now - cached["ts"] < CACHE_TTL):
+        participants = cached["participants"]
+    else:
+        participants = []
+        try:
+            ginfo = c.get_group_info(chat_jid)
+            for p in getattr(ginfo, "Participants", []):
+                p_jid = jid_to_str(getattr(p, "JID", None))
+                p_lid = jid_to_str(getattr(p, "LID", None))
+                p_num = jid_to_str(getattr(p, "PhoneNumber", None))
+                is_adm = bool(getattr(p, "IsAdmin", False) or getattr(p, "IsSuperAdmin", False))
+                all_p_ids = [x for x in (p_jid, p_lid, p_num) if x]
+                if all_p_ids:
+                    participants.append({
+                        "id": p_lid or p_jid or p_num,
+                        "jid": p_num or (p_jid if p_jid.endswith("@s.whatsapp.net") else ""),
+                        "lid": p_lid or (p_jid if p_jid.endswith("@lid") else ""),
+                        "allIds": all_p_ids,
+                        "admin": "admin" if is_adm else None,
+                        "isAdmin": is_adm,
+                    })
+            if participants:
+                group_cache[chat_str] = {"ts": now, "participants": participants}
+        except Exception as e:
+            print(f"[GROUP INFO WARN] {e}", flush=True)
+
+    admin_ids = set()
+    for p in participants:
+        if p["isAdmin"]:
+            admin_ids.update(p.get("allIds", []))
+
+    if is_from_me:
+        sender_ids = sender_ids | bot_ids
+
+    is_bot_admin = bool(bot_ids & admin_ids)
+    is_sender_admin = bool((sender_ids & admin_ids) or (is_from_me and is_bot_admin))
+
+    if is_sender_admin:
+        admin_ids.update(sender_ids)
+    if is_bot_admin:
+        admin_ids.update(bot_ids)
+
+    return {
+        "isGroup": True,
+        "isAdmin": is_sender_admin,
+        "isBotAdmin": is_bot_admin,
+        "botJid": bot_jid,
+        "botLid": bot_lid,
+        "adminIds": list(admin_ids),
+        "participants": participants,
+    }
 
 
 def extract_text(msg) -> str:
@@ -63,20 +250,26 @@ def extract_text(msg) -> str:
 
 def request_pairing():
     time.sleep(3)
-    for attempt in range(1, 4):
+    for attempt in range(1, 5):
         try:
             code = client.PairPhone(PHONE_NUMBER, show_push_notification=True)
             if code:
                 print(f"\n[PAIRING CODE XENIUS AI] : {code}\n", flush=True)
             return
         except Exception as e:
-            print(f"[PAIRING RETRY {attempt}/3] Menunggu koneksi socket ({e})...", flush=True)
+            print(f"[PAIRING RETRY {attempt}/4] Menunggu socket siap ({e})...", flush=True)
             time.sleep(3)
 
 
 @client.event(ConnectedEv)
 def on_connected(c: NewClient, _: ConnectedEv):
     print("\n[ONLINE] XENIUS AI Python (neonize) terhubung!\n", flush=True)
+
+
+@client.event(StreamReplacedEv)
+def on_replaced(c: NewClient, _: StreamReplacedEv):
+    print("\n[REPLACED] Sesi diambil alih proses lain, menutup...\n", flush=True)
+    os._exit(0)
 
 
 @client.event(MessageEv)
@@ -92,11 +285,15 @@ def on_message(c: NewClient, message: MessageEv):
             return
 
         sender_str = jid_to_str(src.Sender) or chat_str
+        sender_alt = jid_to_str(getattr(src, "SenderAlt", None))
+        sender_ids = {x for x in (sender_str, sender_alt) if x}
+
         text = extract_text(message.Message).strip()
         if not text:
             return
 
-        print(f"[IN] {sender_str} -> {text[:60]}", flush=True)
+        gctx = get_group_context(c, src.Chat, chat_str, sender_ids, bool(src.IsFromMe))
+        print(f"[IN] {sender_str} (admin={gctx['isAdmin']}, botAdmin={gctx['isBotAdmin']}) -> {text[:60]}", flush=True)
 
         resp = requests.post(
             BRIDGE_URL,
@@ -107,6 +304,7 @@ def on_message(c: NewClient, message: MessageEv):
                 "fromMe": bool(src.IsFromMe),
                 "id": msg_id,
                 "text": text,
+                **gctx,
             },
             timeout=60,
         )
@@ -148,6 +346,7 @@ def on_message(c: NewClient, message: MessageEv):
 
 
 if __name__ == "__main__":
+    threading.Thread(target=start_action_server, daemon=True).start()
     if not is_paired(SESSION_DB):
         threading.Thread(target=request_pairing, daemon=True).start()
     client.connect()
