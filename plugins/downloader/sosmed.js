@@ -1,4 +1,5 @@
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const MOBILE_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1';
 const MAX_BYTES = 60 * 1024 * 1024; // Batas 60 MB agar aman di RAM HP
 
 function extractUrl(text) {
@@ -46,10 +47,134 @@ async function downloadTikwm(url) {
   return json.data;
 }
 
+function extractDouyinIdFromStr(str) {
+  const m = String(str || '').match(/(?:\/(?:video|note|slides)\/|[?&](?:modal_id|aweme_id)=)(\d{15,22})/i);
+  return m ? m[1] : '';
+}
+
+async function resolveDouyinId(url) {
+  const direct = extractDouyinIdFromStr(url);
+  if (direct) return direct;
+
+  let current = url;
+  for (let i = 0; i < 6; i++) {
+    const res = await fetch(current, {
+      headers: { 'User-Agent': MOBILE_UA, 'Accept': 'text/html,*/*' },
+      redirect: 'manual'
+    });
+    const loc = res.headers.get('location');
+    if (!loc) {
+      const html = await res.text().catch(() => '');
+      return extractDouyinIdFromStr(html);
+    }
+    const nextUrl = new URL(loc, current).href;
+    const found = extractDouyinIdFromStr(nextUrl);
+    if (found) return found;
+    current = nextUrl;
+  }
+  return '';
+}
+
+function findItemInRouterData(obj) {
+  if (!obj || typeof obj !== 'object') return null;
+  if (Array.isArray(obj.item_list) && obj.item_list[0]) return obj.item_list[0];
+  for (const val of Object.values(obj)) {
+    const found = findItemInRouterData(val);
+    if (found) return found;
+  }
+  return null;
+}
+
+async function downloadDouyin(rawUrl) {
+  const id = await resolveDouyinId(rawUrl);
+  const canonicalUrl = id ? `https://www.douyin.com/video/${id}` : rawUrl;
+
+  // Lapis 1: TikWM dengan URL canonical (www.douyin.com/video/<id>)
+  try {
+    const data = await downloadTikwm(canonicalUrl);
+    return {
+      author: data.author?.nickname || '-',
+      title: data.title || '-',
+      images: Array.isArray(data.images) ? data.images : [],
+      videoUrl: data.hdplay || data.play || '',
+      headers: {}
+    };
+  } catch (_) {}
+
+  // Lapis 2: Ekstrak langsung dari halaman share mobile iesdouyin.com
+  if (id) {
+    try {
+      const shareRes = await fetch(`https://www.iesdouyin.com/share/video/${id}/`, {
+        headers: { 'User-Agent': MOBILE_UA, 'Accept': 'text/html' },
+        redirect: 'follow'
+      });
+      const html = await shareRes.text();
+      const routerMatch = html.match(/window\._ROUTER_DATA\s*=\s*(\{[\s\S]*?\})\s*;?\s*<\/script>/);
+      if (routerMatch) {
+        const parsed = JSON.parse(routerMatch[1]);
+        const item = findItemInRouterData(parsed);
+        if (item) {
+          const author = item.author?.nickname || '-';
+          const title = item.desc || '-';
+          if (Array.isArray(item.images) && item.images.length) {
+            const imgs = item.images
+              .map(im => im?.url_list?.[im.url_list.length - 1] || im?.url_list?.[0])
+              .filter(Boolean);
+            if (imgs.length) return { author, title, images: imgs, videoUrl: '', headers: {} };
+          }
+          const uri = item.video?.play_addr?.uri;
+          if (uri) {
+            return {
+              author,
+              title,
+              images: [],
+              videoUrl: `https://aweme.snssdk.com/aweme/v1/play/?video_id=${encodeURIComponent(uri)}&ratio=1080p&line=0`,
+              headers: { 'User-Agent': MOBILE_UA, 'Referer': 'https://www.iesdouyin.com/' }
+            };
+          }
+        }
+      }
+      const uriFallback = html.match(/"play_addr"\s*:\s*\{[^}]*"uri"\s*:\s*"([^"]+)"/);
+      if (uriFallback) {
+        return {
+          author: '-',
+          title: '-',
+          images: [],
+          videoUrl: `https://aweme.snssdk.com/aweme/v1/play/?video_id=${encodeURIComponent(uriFallback[1])}&ratio=1080p&line=0`,
+          headers: { 'User-Agent': MOBILE_UA, 'Referer': 'https://www.iesdouyin.com/' }
+        };
+      }
+    } catch (_) {}
+  }
+
+  // Lapis 3: Fallback SaveTik
+  const stRes = await fetch('https://savetik.co/api/ajaxSearch', {
+    method: 'POST',
+    headers: {
+      'User-Agent': UA,
+      'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+      'Origin': 'https://savetik.co',
+      'Referer': 'https://savetik.co/en'
+    },
+    body: new URLSearchParams({ q: canonicalUrl, lang: 'en' })
+  });
+  const stJson = await stRes.json();
+  const stHtml = stJson?.data || '';
+  const mp4Match = stHtml.match(/href="(https:\/\/[^"]+)"[^>]*>[^<]*Download MP4/i) || stHtml.match(/href="(https:\/\/[^"]+)"[^>]*class="[^"]*tik-button-dl/i);
+  if (!mp4Match) throw new Error('Video Douyin tidak ditemukan atau sedang dibatasi.');
+
+  return {
+    author: '-',
+    title: '-',
+    images: [],
+    videoUrl: unescapeUrl(mp4Match[1]),
+    headers: {}
+  };
+}
+
 async function downloadInstagram(url) {
   const scMatch = url.match(/\/(p|reel|reels|tv)\/([A-Za-z0-9_-]+)/i);
 
-  // Metode 1: Embed publik Instagram
   if (scMatch) {
     try {
       const embedUrl = `https://www.instagram.com/${scMatch[1]}/${scMatch[2]}/embed/captioned/`;
@@ -58,17 +183,12 @@ async function downloadInstagram(url) {
       });
       const html = await res.text();
       const vidMatch = html.match(/"video_url":"([^"]+)"/);
-      if (vidMatch) {
-        return { type: 'video', mediaUrl: unescapeUrl(vidMatch[1]) };
-      }
+      if (vidMatch) return { type: 'video', mediaUrl: unescapeUrl(vidMatch[1]) };
       const imgMatch = html.match(/"display_url":"([^"]+)"/);
-      if (imgMatch) {
-        return { type: 'image', mediaUrl: unescapeUrl(imgMatch[1]) };
-      }
+      if (imgMatch) return { type: 'image', mediaUrl: unescapeUrl(imgMatch[1]) };
     } catch (_) {}
   }
 
-  // Metode 2: Fallback API ajaxSearch
   const res = await fetch('https://v3.igdownloader.app/api/ajaxSearch', {
     method: 'POST',
     headers: {
@@ -90,7 +210,6 @@ async function downloadInstagram(url) {
 }
 
 async function downloadFacebook(url) {
-  // Metode 1: Ekstrak stream HD/SD langsung dari HTML Facebook
   try {
     const res = await fetch(url, {
       headers: {
@@ -113,7 +232,6 @@ async function downloadFacebook(url) {
     }
   } catch (_) {}
 
-  // Metode 2: Fallback fdownloader
   const res = await fetch('https://fdownloader.net/api/ajaxSearch', {
     method: 'POST',
     headers: {
@@ -232,8 +350,7 @@ module.exports = [
           }
           return;
         }
-        const videoUrl = data.hdplay || data.play;
-        const { buffer } = await fetchBuffer(videoUrl);
+        const { buffer } = await fetchBuffer(data.hdplay || data.play);
         await sock.sendMessage(m.chat, { video: buffer, caption }, { quoted: m });
       } catch (e) {
         await reply(`❌ Gagal mengunduh TikTok: ${e.message}`);
@@ -244,22 +361,22 @@ module.exports = [
     name: 'douyin',
     aliases: ['dy', 'douyindl'],
     category: 'downloader',
-    description: 'Download video Douyin tanpa watermark',
+    description: 'Download video atau slide foto Douyin tanpa watermark',
     async execute({ sock, m, text, reply }) {
       const url = extractUrl(text);
       if (!url) return reply('⚠️ Masukkan link Douyin!\nContoh: *.douyin https://v.douyin.com/xxxxx/*');
       await reply('⏳ Mengunduh video Douyin...');
       try {
-        const data = await downloadTikwm(url);
-        const caption = `🎶 *DOUYIN DOWNLOADER*\n• *Author:* ${data.author?.nickname || '-'}\n• *Judul:* ${data.title || '-'}`;
-        if (Array.isArray(data.images) && data.images.length) {
+        const data = await downloadDouyin(url);
+        const caption = `🎶 *DOUYIN DOWNLOADER*\n• *Author:* ${data.author}\n• *Judul:* ${data.title}`;
+        if (data.images.length) {
           for (let i = 0; i < Math.min(data.images.length, 5); i++) {
-            const { buffer } = await fetchBuffer(data.images[i]);
+            const { buffer } = await fetchBuffer(data.images[i], data.headers);
             await sock.sendMessage(m.chat, { image: buffer, caption: i === 0 ? caption : '' }, { quoted: m });
           }
           return;
         }
-        const { buffer } = await fetchBuffer(data.hdplay || data.play);
+        const { buffer } = await fetchBuffer(data.videoUrl, data.headers);
         await sock.sendMessage(m.chat, { video: buffer, caption }, { quoted: m });
       } catch (e) {
         await reply(`❌ Gagal mengunduh Douyin: ${e.message}`);
