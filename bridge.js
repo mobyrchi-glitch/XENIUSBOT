@@ -91,6 +91,25 @@ const server = http.createServer(async (req, res) => {
             await callPyAction({ action: "deleteMessage", jid: jid || data.chat, key: content.delete });
             return { key: content.delete };
           }
+          if (content && typeof content === "object" && Buffer.isBuffer(content.sticker)) {
+            replies.push({
+              jid: jid || data.chat,
+              mediaType: "sticker",
+              mediaBase64: content.sticker.toString("base64"),
+              packname: content.packname || "",
+              author: content.author || ""
+            });
+            return { key: { id: `py_${Date.now()}_${Math.random().toString(36).slice(2, 7)}` } };
+          }
+          if (content && typeof content === "object" && Buffer.isBuffer(content.audio)) {
+            replies.push({
+              jid: jid || data.chat,
+              mediaType: "audio",
+              mediaBase64: content.audio.toString("base64"),
+              ptt: Boolean(content.ptt)
+            });
+            return { key: { id: `py_${Date.now()}_${Math.random().toString(36).slice(2, 7)}` } };
+          }
           const item = serializeContent(content);
           if (item) replies.push({ jid: jid || data.chat, ...item });
           return { key: { id: `py_${Date.now()}_${Math.random().toString(36).slice(2, 7)}` } };

@@ -15,6 +15,7 @@ PHONE_NUMBER = "6285182818193"
 BRIDGE_URL = "http://127.0.0.1:8765/msg"
 ACTION_PORT = 8766
 SESSION_DB = "/data/data/com.termux/files/home/xenius-bot/xenius_python.sqlite3"
+MAX_MEDIA_BYTES = 25 * 1024 * 1024
 
 client = NewClient(SESSION_DB)
 sent_ids = set()
@@ -228,13 +229,24 @@ def get_group_context(c: NewClient, chat_jid, chat_str: str, sender_ids: set, is
     }
 
 
+def unwrap_message(msg):
+    if not msg:
+        return None
+    if msg.HasField("ephemeralMessage") and msg.ephemeralMessage.HasField("message"):
+        return unwrap_message(msg.ephemeralMessage.message)
+    if msg.HasField("viewOnceMessage") and msg.viewOnceMessage.HasField("message"):
+        return unwrap_message(msg.viewOnceMessage.message)
+    if msg.HasField("viewOnceMessageV2") and msg.viewOnceMessageV2.HasField("message"):
+        return unwrap_message(msg.viewOnceMessageV2.message)
+    if msg.HasField("deviceSentMessage") and msg.deviceSentMessage.HasField("message"):
+        return unwrap_message(msg.deviceSentMessage.message)
+    return msg
+
+
 def extract_text(msg) -> str:
+    msg = unwrap_message(msg)
     if not msg:
         return ""
-    if msg.HasField("ephemeralMessage") and msg.ephemeralMessage.HasField("message"):
-        return extract_text(msg.ephemeralMessage.message)
-    if msg.HasField("deviceSentMessage") and msg.deviceSentMessage.HasField("message"):
-        return extract_text(msg.deviceSentMessage.message)
     if msg.conversation:
         return msg.conversation
     if msg.HasField("extendedTextMessage") and msg.extendedTextMessage.text:
@@ -246,6 +258,71 @@ def extract_text(msg) -> str:
     if msg.HasField("documentMessage") and msg.documentMessage.caption:
         return msg.documentMessage.caption
     return ""
+
+
+def inspect_media_container(msg):
+    msg = unwrap_message(msg)
+    if not msg:
+        return None
+    if msg.HasField("imageMessage"):
+        size = int(getattr(msg.imageMessage, "fileLength", 0) or 0)
+        return {"type": "image", "seconds": 0, "ptt": False, "size": size, "container": msg}
+    if msg.HasField("videoMessage"):
+        size = int(getattr(msg.videoMessage, "fileLength", 0) or 0)
+        sec = int(getattr(msg.videoMessage, "seconds", 0) or 0)
+        return {"type": "video", "seconds": sec, "ptt": False, "size": size, "container": msg}
+    if msg.HasField("audioMessage"):
+        size = int(getattr(msg.audioMessage, "fileLength", 0) or 0)
+        sec = int(getattr(msg.audioMessage, "seconds", 0) or 0)
+        ptt = bool(getattr(msg.audioMessage, "ptt", False))
+        return {"type": "audio", "seconds": sec, "ptt": ptt, "size": size, "container": msg}
+    return None
+
+
+def extract_attached_media(c: NewClient, raw_msg, text: str):
+    cmd_hint = text.lower()
+    needs_media = any(k in cmd_hint for k in ("audiosticker", "asticker", "stikeraudio", "sticker", "stiker", "toimg", "tomp3"))
+    if not needs_media:
+        return None
+
+    msg = unwrap_message(raw_msg)
+    if not msg:
+        return None
+
+    info = inspect_media_container(msg)
+    is_quoted = False
+
+    if not info:
+        ctx = None
+        for field in ("extendedTextMessage", "imageMessage", "videoMessage", "audioMessage", "stickerMessage"):
+            if msg.HasField(field):
+                sub = getattr(msg, field)
+                if sub.HasField("contextInfo"):
+                    ctx = sub.contextInfo
+                    break
+        if ctx and ctx.HasField("quotedMessage"):
+            info = inspect_media_container(ctx.quotedMessage)
+            is_quoted = True
+
+    if not info:
+        return None
+    if info["size"] and info["size"] > MAX_MEDIA_BYTES:
+        return {"type": info["type"], "tooLarge": True, "seconds": info["seconds"], "ptt": info["ptt"], "isQuoted": is_quoted}
+
+    try:
+        raw_bytes = c.download_any(info["container"])
+        if not raw_bytes:
+            return None
+        return {
+            "type": info["type"],
+            "base64": base64.b64encode(raw_bytes).decode("ascii"),
+            "seconds": info["seconds"],
+            "ptt": info["ptt"],
+            "isQuoted": is_quoted,
+        }
+    except Exception as e:
+        print(f"[MEDIA DOWNLOAD WARN] {e}", flush=True)
+        return None
 
 
 def request_pairing():
@@ -292,6 +369,7 @@ def on_message(c: NewClient, message: MessageEv):
         if not text:
             return
 
+        media_payload = extract_attached_media(c, message.Message, text)
         gctx = get_group_context(c, src.Chat, chat_str, sender_ids, bool(src.IsFromMe))
         print(f"[IN] {sender_str} (admin={gctx['isAdmin']}, botAdmin={gctx['isBotAdmin']}) -> {text[:60]}", flush=True)
 
@@ -304,9 +382,10 @@ def on_message(c: NewClient, message: MessageEv):
                 "fromMe": bool(src.IsFromMe),
                 "id": msg_id,
                 "text": text,
+                "media": media_payload,
                 **gctx,
             },
-            timeout=60,
+            timeout=90,
         )
         data = resp.json()
 
@@ -323,9 +402,20 @@ def on_message(c: NewClient, message: MessageEv):
                 elif media_type == "video":
                     res = c.send_video(target, raw_bytes, caption=caption)
                 elif media_type == "audio":
-                    res = c.send_audio(target, raw_bytes)
+                    try:
+                        res = c.send_audio(target, raw_bytes, ptt=bool(item.get("ptt", False)))
+                    except TypeError:
+                        res = c.send_audio(target, raw_bytes)
                 elif media_type == "sticker":
-                    res = c.send_sticker(target, raw_bytes)
+                    try:
+                        res = c.send_sticker(
+                            target,
+                            raw_bytes,
+                            name=item.get("author") or "",
+                            packname=item.get("packname") or "",
+                        )
+                    except TypeError:
+                        res = c.send_sticker(target, raw_bytes)
                 elif media_type == "document":
                     res = c.send_document(
                         target,
