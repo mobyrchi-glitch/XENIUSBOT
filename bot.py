@@ -232,14 +232,13 @@ def get_group_context(c: NewClient, chat_jid, chat_str: str, sender_ids: set, is
 def unwrap_message(msg):
     if not msg:
         return None
-    if msg.HasField("ephemeralMessage") and msg.ephemeralMessage.HasField("message"):
-        return unwrap_message(msg.ephemeralMessage.message)
-    if msg.HasField("viewOnceMessage") and msg.viewOnceMessage.HasField("message"):
-        return unwrap_message(msg.viewOnceMessage.message)
-    if msg.HasField("viewOnceMessageV2") and msg.viewOnceMessageV2.HasField("message"):
-        return unwrap_message(msg.viewOnceMessageV2.message)
-    if msg.HasField("deviceSentMessage") and msg.deviceSentMessage.HasField("message"):
-        return unwrap_message(msg.deviceSentMessage.message)
+    for wrapper in ("ephemeralMessage", "viewOnceMessage", "viewOnceMessageV2", "viewOnceMessageV2Extension", "documentWithCaptionMessage", "deviceSentMessage"):
+        if msg.HasField(wrapper):
+            sub = getattr(msg, wrapper)
+            if sub.HasField("message"):
+                return unwrap_message(sub.message)
+    if msg.HasField("editedMessage") and msg.editedMessage.HasField("message"):
+        return unwrap_message(msg.editedMessage.message)
     return msg
 
 
@@ -260,16 +259,66 @@ def extract_text(msg) -> str:
     return ""
 
 
+def inspect_webp_riff(data: bytes) -> dict:
+    if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+        return {"valid": False, "size": len(data)}
+    pos = 12
+    chunks = []
+    exif_json = ""
+    while pos + 8 <= len(data):
+        fourcc = data[pos:pos+4].decode("latin1", errors="replace")
+        csize = int.from_bytes(data[pos+4:pos+8], "little")
+        payload = data[pos+8:pos+8+csize]
+        chunks.append(f"{fourcc}({csize}B)")
+        if fourcc == "EXIF":
+            idx = payload.find(b"{")
+            if idx != -1:
+                exif_json = payload[idx:].rstrip(b"\x00").decode("utf-8", errors="replace")
+        pos += 8 + csize + (csize % 2)
+    return {"valid": True, "size": len(data), "chunks": chunks, "exif": exif_json}
+
+
 def inspect_media_container(msg):
     msg = unwrap_message(msg)
     if not msg:
         return None
+    if msg.HasField("stickerMessage"):
+        size = int(getattr(msg.stickerMessage, "fileLength", 0) or 0)
+        msg_fields = [f.name for f, _ in msg.ListFields()]
+        proto_fields = {"_msgFields": msg_fields}
+        for fdesc, fval in msg.stickerMessage.ListFields():
+            if fdesc.name == "contextInfo":
+                ctx_fields = {}
+                for cf, cv in fval.ListFields():
+                    ctx_fields[cf.name] = f"<bytes:{len(cv)}>" if isinstance(cv, (bytes, bytearray)) else str(cv)[:100]
+                proto_fields["contextInfo"] = ctx_fields
+            elif isinstance(fval, (bytes, bytearray)):
+                proto_fields[fdesc.name] = f"<bytes:{len(fval)}>"
+            else:
+                proto_fields[fdesc.name] = str(fval)[:120]
+        proto_fields["_allSchemaFields"] = [f.name for f in msg.stickerMessage.DESCRIPTOR.fields]
+        return {"type": "sticker", "seconds": 0, "ptt": False, "size": size, "container": msg, "proto": proto_fields}
+    if False and msg.HasField("stickerMessage"):
+        size = int(getattr(msg.stickerMessage, "fileLength", 0) or 0)
+        proto_fields = {}
+        for fdesc, fval in msg.stickerMessage.ListFields():
+            if isinstance(fval, (bytes, bytearray)):
+                proto_fields[fdesc.name] = f"<bytes:{len(fval)}>"
+            elif fdesc.name == "contextInfo":
+                proto_fields[fdesc.name] = "<contextInfo>"
+            else:
+                proto_fields[fdesc.name] = str(fval)[:120]
+        return {"type": "sticker", "seconds": 0, "ptt": False, "size": size, "container": msg, "proto": proto_fields}
     if msg.HasField("imageMessage"):
         size = int(getattr(msg.imageMessage, "fileLength", 0) or 0)
         return {"type": "image", "seconds": 0, "ptt": False, "size": size, "container": msg}
     if msg.HasField("videoMessage"):
         size = int(getattr(msg.videoMessage, "fileLength", 0) or 0)
         sec = int(getattr(msg.videoMessage, "seconds", 0) or 0)
+        return {"type": "video", "seconds": sec, "ptt": False, "size": size, "container": msg}
+    if msg.HasField("ptvMessage"):
+        size = int(getattr(msg.ptvMessage, "fileLength", 0) or 0)
+        sec = int(getattr(msg.ptvMessage, "seconds", 0) or 0)
         return {"type": "video", "seconds": sec, "ptt": False, "size": size, "container": msg}
     if msg.HasField("audioMessage"):
         size = int(getattr(msg.audioMessage, "fileLength", 0) or 0)
@@ -281,7 +330,7 @@ def inspect_media_container(msg):
 
 def extract_attached_media(c: NewClient, raw_msg, text: str):
     cmd_hint = text.lower()
-    needs_media = any(k in cmd_hint for k in ("audiosticker", "asticker", "stikeraudio", "sticker", "stiker", "toimg", "tomp3"))
+    needs_media = any(k in cmd_hint for k in ("audiosticker", "asticker", "stikeraudio", "saudio", "sticker", "stiker", "toimg", "tomp3"))
     if not needs_media:
         return None
 
@@ -293,16 +342,13 @@ def extract_attached_media(c: NewClient, raw_msg, text: str):
     is_quoted = False
 
     if not info:
-        ctx = None
-        for field in ("extendedTextMessage", "imageMessage", "videoMessage", "audioMessage", "stickerMessage"):
-            if msg.HasField(field):
-                sub = getattr(msg, field)
-                if sub.HasField("contextInfo"):
-                    ctx = sub.contextInfo
-                    break
-        if ctx and ctx.HasField("quotedMessage"):
-            info = inspect_media_container(ctx.quotedMessage)
-            is_quoted = True
+        for _, sub in msg.ListFields():
+            if hasattr(sub, "HasField") and sub.HasField("contextInfo"):
+                if sub.contextInfo.HasField("quotedMessage"):
+                    info = inspect_media_container(sub.contextInfo.quotedMessage)
+                    if info:
+                        is_quoted = True
+                        break
 
     if not info:
         return None
@@ -312,7 +358,36 @@ def extract_attached_media(c: NewClient, raw_msg, text: str):
     try:
         raw_bytes = c.download_any(info["container"])
         if not raw_bytes:
+            print("[MEDIA WARN] download_any kosong", flush=True)
             return None
+        print(f"[MEDIA] type={info['type']} quoted={is_quoted} bytes={len(raw_bytes)} sec={info['seconds']}", flush=True)
+        if info["type"] == "sticker":
+            riff_info = inspect_webp_riff(raw_bytes)
+            print(f"[STICKER INSPECT] proto={info.get('proto')} riff={riff_info}", flush=True)
+            return {
+                "type": "sticker",
+                "riff": riff_info,
+                "proto": info.get("proto", {}),
+                "isQuoted": is_quoted,
+            }
+        if info["type"] == "sticker":
+            riff_info = inspect_webp_riff(raw_bytes)
+            print(f"[STICKER INSPECT] proto={info.get('proto')} riff={riff_info}", flush=True)
+            return {
+                "type": "sticker",
+                "riff": riff_info,
+                "proto": info.get("proto", {}),
+                "isQuoted": is_quoted,
+            }
+        if info["type"] == "sticker":
+            riff_info = inspect_webp_riff(raw_bytes)
+            print(f"[STICKER INSPECT] proto={info.get('proto')} riff={riff_info}", flush=True)
+            return {
+                "type": "sticker",
+                "riff": riff_info,
+                "proto": info.get("proto", {}),
+                "isQuoted": is_quoted,
+            }
         return {
             "type": info["type"],
             "base64": base64.b64encode(raw_bytes).decode("ascii"),
@@ -348,6 +423,62 @@ def on_replaced(c: NewClient, _: StreamReplacedEv):
     print("\n[REPLACED] Sesi diambil alih proses lain, menutup...\n", flush=True)
     os._exit(0)
 
+
+def set_proto_field(msg_obj, candidates, value):
+    if value is None:
+        return
+    fields = msg_obj.DESCRIPTOR.fields_by_name
+    for name in candidates:
+        if name in fields:
+            setattr(msg_obj, name, value)
+            return
+
+
+def send_webp_sticker(c: NewClient, target, webp_bytes: bytes, audio_bytes: bytes = None, audio_seconds: int = 1, audio_mime: str = "audio/ogg; codecs=opus"):
+    from neonize.proto.waE2E.WAWebProtobufsE2E_pb2 import AudioMessage, Message, StickerMessage
+    from neonize.utils.enum import MediaType
+
+    try:
+        up = c.upload(webp_bytes, MediaType.MediaImage)
+    except TypeError:
+        up = c.upload(webp_bytes)
+
+    is_anim = (b"ANIM" in webp_bytes) or (b"ANMF" in webp_bytes)
+    st = StickerMessage()
+
+    set_proto_field(st, ["URL", "url"], getattr(up, "url", None) or getattr(up, "URL", ""))
+    set_proto_field(st, ["directPath", "direct_path"], getattr(up, "direct_path", None) or getattr(up, "DirectPath", ""))
+    set_proto_field(st, ["mediaKey", "media_key"], getattr(up, "media_key", None) or getattr(up, "MediaKey", b""))
+    set_proto_field(st, ["fileEncSHA256", "file_enc_sha256", "fileEncSha256"], getattr(up, "file_enc_sha256", None) or getattr(up, "FileEncSHA256", b""))
+    set_proto_field(st, ["fileSHA256", "file_sha256", "fileSha256"], getattr(up, "file_sha256", None) or getattr(up, "FileSHA256", b""))
+    set_proto_field(st, ["fileLength", "file_length"], getattr(up, "file_length", None) or getattr(up, "FileLength", len(webp_bytes)))
+    set_proto_field(st, ["mediaKeyTimestamp", "media_key_timestamp"], int(time.time()))
+    set_proto_field(st, ["stickerSentTS", "sticker_sent_ts"], int(time.time() * 1000))
+    set_proto_field(st, ["mimetype"], "image/webp")
+    set_proto_field(st, ["isAnimated", "is_animated"], is_anim)
+    set_proto_field(st, ["width"], 512)
+    set_proto_field(st, ["height"], 512)
+
+    if audio_bytes and "audioMessage" in st.DESCRIPTOR.fields_by_name:
+        try:
+            up_aud = c.upload(audio_bytes, MediaType.MediaAudio)
+        except TypeError:
+            up_aud = c.upload(audio_bytes)
+
+        aud = AudioMessage()
+        set_proto_field(aud, ["URL", "url"], getattr(up_aud, "url", None) or getattr(up_aud, "URL", ""))
+        set_proto_field(aud, ["directPath", "direct_path"], getattr(up_aud, "direct_path", None) or getattr(up_aud, "DirectPath", ""))
+        set_proto_field(aud, ["mediaKey", "media_key"], getattr(up_aud, "media_key", None) or getattr(up_aud, "MediaKey", b""))
+        set_proto_field(aud, ["fileEncSHA256", "file_enc_sha256", "fileEncSha256"], getattr(up_aud, "file_enc_sha256", None) or getattr(up_aud, "FileEncSHA256", b""))
+        set_proto_field(aud, ["fileSHA256", "file_sha256", "fileSha256"], getattr(up_aud, "file_sha256", None) or getattr(up_aud, "FileSHA256", b""))
+        set_proto_field(aud, ["fileLength", "file_length"], getattr(up_aud, "file_length", None) or getattr(up_aud, "FileLength", len(audio_bytes)))
+        set_proto_field(aud, ["mediaKeyTimestamp", "media_key_timestamp"], int(time.time()))
+        set_proto_field(aud, ["mimetype"], audio_mime or "audio/ogg; codecs=opus")
+        set_proto_field(aud, ["seconds"], max(1, int(audio_seconds or 1)))
+        set_proto_field(aud, ["ptt"], False)
+        st.audioMessage.CopyFrom(aud)
+
+    return c.send_message(target, Message(stickerMessage=st))
 
 @client.event(MessageEv)
 def on_message(c: NewClient, message: MessageEv):
@@ -407,15 +538,15 @@ def on_message(c: NewClient, message: MessageEv):
                     except TypeError:
                         res = c.send_audio(target, raw_bytes)
                 elif media_type == "sticker":
-                    try:
-                        res = c.send_sticker(
-                            target,
-                            raw_bytes,
-                            name=item.get("author") or "",
-                            packname=item.get("packname") or "",
-                        )
-                    except TypeError:
-                        res = c.send_sticker(target, raw_bytes)
+                    aud_bytes = base64.b64decode(item["audioBase64"]) if item.get("audioBase64") else None
+                    res = send_webp_sticker(
+                        c,
+                        target,
+                        raw_bytes,
+                        audio_bytes=aud_bytes,
+                        audio_seconds=int(item.get("audioSeconds") or 1),
+                        audio_mime=item.get("audioMimetype") or "audio/ogg; codecs=opus",
+                    )
                 elif media_type == "document":
                     res = c.send_document(
                         target,

@@ -5,6 +5,7 @@ const { execFile, execFileSync } = require('child_process');
 
 const MAX_DURATION = 25;
 const SESSION_TTL = 60 * 1000; // 60 detik
+const MAX_STICKER_BYTES = 480 * 1024; // <= 480 KB agar auto-play di WhatsApp
 const photoSessions = new Map();
 
 function hasLocalFfmpeg() {
@@ -18,37 +19,34 @@ function hasLocalFfmpeg() {
 
 const USE_LOCAL_FFMPEG = hasLocalFfmpeg();
 
-function runFfmpeg(args) {
+function runFfmpeg(args, fullLog = false) {
   return new Promise((resolve, reject) => {
     const bin = USE_LOCAL_FFMPEG ? 'ffmpeg' : 'proot-distro';
     const finalArgs = USE_LOCAL_FFMPEG
       ? args
       : ['login', 'ubuntu', '--', 'ffmpeg', ...args];
 
-    execFile(bin, finalArgs, { maxBuffer: 25 * 1024 * 1024 }, (err, stdout, stderr) => {
+    execFile(bin, finalArgs, { maxBuffer: 30 * 1024 * 1024 }, (err, stdout, stderr) => {
+      const outStr = String(stdout || '');
+      const errStr = String(stderr || '');
       if (err) {
-        const msg = String(stderr || err.message || '');
-        return reject(new Error(msg.slice(-300)));
+        return reject(new Error(fullLog ? errStr : errStr.slice(-350) || err.message));
       }
-      resolve({ stdout: String(stdout || ''), stderr: String(stderr || '') });
+      resolve({ stdout: outStr, stderr: errStr });
     });
   });
 }
 
-async function probeMedia(filePath) {
+async function probeDuration(filePath) {
   let info = '';
   try {
-    const res = await runFfmpeg(['-i', filePath]);
+    const res = await runFfmpeg(['-i', filePath], true);
     info = res.stderr;
   } catch (e) {
     info = e.message || '';
   }
   const m = info.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/i);
-  const duration = m
-    ? Number(m[1]) * 3600 + Number(m[2]) * 60 + parseFloat(m[3])
-    : 0;
-  const hasAudio = /Stream\s+#\d+:\d+.*:\s*Audio:/i.test(info);
-  return { duration, hasAudio };
+  return m ? Number(m[1]) * 3600 + Number(m[2]) * 60 + parseFloat(m[3]) : 0;
 }
 
 function parsePackAuthor(text, fallbackAuthor) {
@@ -67,7 +65,7 @@ function addWebpExif(webpBuffer, packname, author) {
     'sticker-pack-id': `com.xenius.audiosticker.${Date.now()}`,
     'sticker-pack-name': packname,
     'sticker-pack-publisher': author,
-    'emojis': ['🎵', '✨']
+    'emojis': ['🎵', '🔊']
   });
   const jsonBuf = Buffer.from(json, 'utf8');
   const exifHeader = Buffer.from([
@@ -93,15 +91,38 @@ function addWebpExif(webpBuffer, packname, author) {
     return webpBuffer;
   }
 
-  let out = Buffer.from(webpBuffer);
+  const out = Buffer.from(webpBuffer);
   const firstChunk = out.slice(12, 16).toString('ascii');
   if (firstChunk === 'VP8X' && out.length >= 30) {
-    out[20] = out[20] | 0x08; // Aktifkan flag EXIF pada header VP8X
+    out[20] = out[20] | 0x08;
   }
 
   const combined = Buffer.concat([out, exifChunk]);
   combined.writeUInt32LE(combined.length - 8, 4);
   return combined;
+}
+
+async function encodeOpusAudio(inputPath, outDir) {
+  const oggOut = path.join(outDir, 'sticker_audio.ogg');
+  try {
+    await runFfmpeg([
+      '-y', '-i', inputPath,
+      '-t', String(MAX_DURATION),
+      '-vn', '-c:a', 'libopus', '-b:a', '48k', '-ar', '48000', '-ac', '1',
+      oggOut
+    ]);
+  } catch {
+    await runFfmpeg([
+      '-y', '-i', inputPath,
+      '-t', String(MAX_DURATION),
+      '-vn', '-c:a', 'libvorbis', '-q:a', '3', '-ar', '44100', '-ac', '1',
+      oggOut
+    ]);
+  }
+  if (!fs.existsSync(oggOut) || fs.statSync(oggOut).size < 256) {
+    return null;
+  }
+  return fs.readFileSync(oggOut);
 }
 
 function makeTempDir() {
@@ -114,23 +135,21 @@ function cleanupDir(dir) {
   } catch {}
 }
 
-async function buildPhotoStickerAndAudio(photoBuf, audioBuf, packname, author) {
+async function buildPhotoAudioSticker(photoBuf, audioBuf, packname, author) {
   const dir = makeTempDir();
   try {
     const imgIn = path.join(dir, 'photo.jpg');
     const audIn = path.join(dir, 'audio_in');
     const webpOut = path.join(dir, 'sticker.webp');
-    const mp3Out = path.join(dir, 'audio.mp3');
 
     fs.writeFileSync(imgIn, photoBuf);
     fs.writeFileSync(audIn, audioBuf);
 
-    const { duration } = await probeMedia(audIn);
+    const duration = await probeDuration(audIn);
     if (duration > MAX_DURATION + 0.5) {
       throw new Error(`Durasi audio/VN (${Math.ceil(duration)}d) melebihi batas maksimal ${MAX_DURATION} detik!`);
     }
 
-    // 1. Konversi Foto -> Stiker WebP 512x512 + EXIF Pack | Author
     await runFfmpeg([
       '-y', '-i', imgIn,
       '-vf', 'scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000',
@@ -138,89 +157,75 @@ async function buildPhotoStickerAndAudio(photoBuf, audioBuf, packname, author) {
       '-lossless', '0',
       '-q:v', '80',
       '-preset', 'default',
-      '-an', '-vsync', '0',
+      '-an',
       webpOut
     ]);
 
-    // 2. Normalisasi Audio/VN maksimal 25 detik
-    await runFfmpeg([
-      '-y', '-i', audIn,
-      '-t', String(MAX_DURATION),
-      '-vn', '-acodec', 'libmp3lame', '-ab', '128k',
-      mp3Out
-    ]);
+    const encodedAudio = await encodeOpusAudio(audIn, dir);
+    if (!encodedAudio) {
+      throw new Error('File audio/VN tidak terbaca atau kosong.');
+    }
 
     const stickerBuf = addWebpExif(fs.readFileSync(webpOut), packname, author);
-    const audioOutBuf = fs.readFileSync(mp3Out);
-    return { stickerBuf, audioOutBuf };
+    return {
+      stickerBuf,
+      audioOutBuf: encodedAudio,
+      seconds: Math.min(MAX_DURATION, Math.max(1, Math.round(duration || 1)))
+    };
   } finally {
     cleanupDir(dir);
   }
 }
 
-async function buildVideoStickerAndAudio(videoBuf, packname, author) {
+async function buildVideoAudioSticker(videoBuf, packname, author) {
   const dir = makeTempDir();
   try {
     const vidIn = path.join(dir, 'video.mp4');
     const webpOut = path.join(dir, 'anim.webp');
-    const mp3Out = path.join(dir, 'sound.mp3');
 
     fs.writeFileSync(vidIn, videoBuf);
 
-    const { duration, hasAudio } = await probeMedia(vidIn);
+    const duration = await probeDuration(vidIn);
     if (duration > MAX_DURATION + 0.5) {
       throw new Error(`Durasi video (${Math.ceil(duration)}d) melebihi batas maksimal ${MAX_DURATION} detik!`);
     }
 
-    // 1. Video -> Stiker GIF (Animated WebP)
-    await runFfmpeg([
-      '-y', '-i', vidIn,
-      '-t', String(MAX_DURATION),
-      '-vf', 'fps=10,scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000',
-      '-vcodec', 'libwebp',
-      '-lossless', '0',
-      '-q:v', '65',
-      '-loop', '0',
-      '-preset', 'default',
-      '-an', '-vsync', '0',
-      webpOut
-    ]);
+    const presets = [
+      { fps: 10, size: 420, q: 58 },
+      { fps: 8,  size: 320, q: 42 },
+      { fps: 7,  size: 270, q: 32 },
+      { fps: 6,  size: 224, q: 25 }
+    ];
 
-    let rawWebp = fs.readFileSync(webpOut);
-    // Kompres ulang otomatis jika ukuran stiker animasi melebihi 950 KB
-    if (rawWebp.length > 950 * 1024) {
+    let rawWebp = null;
+    for (const p of presets) {
       await runFfmpeg([
         '-y', '-i', vidIn,
         '-t', String(MAX_DURATION),
-        '-vf', 'fps=8,scale=384:384:force_original_aspect_ratio=decrease,pad=384:384:(ow-iw)/2:(oh-ih)/2:color=0x00000000',
+        '-vf', `fps=${p.fps},scale=${p.size}:${p.size}:force_original_aspect_ratio=decrease,pad=${p.size}:${p.size}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`,
         '-vcodec', 'libwebp',
         '-lossless', '0',
-        '-q:v', '50',
+        '-q:v', String(p.q),
         '-loop', '0',
         '-preset', 'default',
-        '-an', '-vsync', '0',
+        '-an',
         webpOut
       ]);
       rawWebp = fs.readFileSync(webpOut);
+      if (rawWebp.length <= MAX_STICKER_BYTES) break;
     }
 
     const stickerBuf = addWebpExif(rawWebp, packname, author);
-
-    // 2. Ekstrak suara dari video (jika video memiliki audio)
     let audioOutBuf = null;
-    if (hasAudio) {
-      try {
-        await runFfmpeg([
-          '-y', '-i', vidIn,
-          '-t', String(MAX_DURATION),
-          '-vn', '-acodec', 'libmp3lame', '-ab', '128k',
-          mp3Out
-        ]);
-        audioOutBuf = fs.readFileSync(mp3Out);
-      } catch (_) {}
-    }
+    try {
+      audioOutBuf = await encodeOpusAudio(vidIn, dir);
+    } catch (_) {}
 
-    return { stickerBuf, audioOutBuf };
+    return {
+      stickerBuf,
+      audioOutBuf,
+      seconds: Math.min(MAX_DURATION, Math.max(1, Math.round(duration || 1)))
+    };
   } finally {
     cleanupDir(dir);
   }
@@ -236,7 +241,7 @@ const GUIDE_TEXT = [
   '',
   '*VERSI VIDEO*',
   '• Kirim/Reply video (maks 25d) dengan *.audiosticker*',
-  '• Otomatis jadi stiker GIF + suara dari video',
+  '• Otomatis jadi stiker GIF + suara tertanam di stiker',
   '• Custom: *.audiosticker Pack | Author*'
 ].join('\n');
 
@@ -245,12 +250,24 @@ module.exports = [
     name: 'audiosticker',
     aliases: ['asticker', 'stikeraudio', 'saudio'],
     category: 'maker',
-    description: 'Buat stiker foto/video dengan audio (maks 25d) + custom Pack | Author',
+    description: 'Buat stiker foto/video dengan suara menempel langsung di dalam stiker',
     async execute({ sock, m, text, reply }) {
       const chat = m.key.remoteJid;
       const sender = m.key.participant || chat;
       const sessionKey = `${chat}:${sender}`;
-      const media = m.media;
+      const media = (() => {
+        if (m.media) return m.media;
+        if (sock?._media) return sock._media;
+        const store = global.__xeniusMedia;
+        if (!store) return null;
+        const entry = store.get(sessionKey) || store.get(chat);
+        if (entry && Date.now() - entry.ts < 15000) {
+          store.delete(sessionKey);
+          store.delete(chat);
+          return entry.media;
+        }
+        return null;
+      })();
       const meta = parsePackAuthor(text, m.pushName);
 
       if (media?.tooLarge) {
@@ -264,7 +281,7 @@ module.exports = [
         photoSessions.delete(sessionKey);
       }
 
-      // 1. Jika mengirim/reply FOTO -> buka sesi 60 detik
+      // 1. Kirim/Reply FOTO -> buka sesi 60 detik
       if (media?.type === 'image' && media.base64) {
         if (existing?.timer) clearTimeout(existing.timer);
         const timer = setTimeout(() => photoSessions.delete(sessionKey), SESSION_TTL);
@@ -272,7 +289,6 @@ module.exports = [
           photoBuf: Buffer.from(media.base64, 'base64'),
           packname: meta.packname,
           author: meta.author,
-          hasCustomText: Boolean(text && text.trim()),
           createdAt: Date.now(),
           timer
         });
@@ -284,7 +300,7 @@ module.exports = [
         );
       }
 
-      // 2. Jika mengirim/reply AUDIO / VN -> gabungkan dengan foto di sesi
+      // 2. Reply AUDIO / VN -> tanamkan suara langsung ke stiker foto
       if (media?.type === 'audio' && media.base64) {
         if (!isSessionValid) {
           return reply('⚠️ Tidak ada sesi foto aktif (atau sesi 60 detik sudah habis).\nKirim/Reply foto dengan *.audiosticker* terlebih dahulu!');
@@ -302,21 +318,31 @@ module.exports = [
         await reply('⏳ Membuat Audio Sticker (Foto + Audio)...');
         try {
           const audioBuf = Buffer.from(media.base64, 'base64');
-          const { stickerBuf, audioOutBuf } = await buildPhotoStickerAndAudio(
+          const { stickerBuf, audioOutBuf, seconds } = await buildPhotoAudioSticker(
             existing.photoBuf,
             audioBuf,
             finalPack,
             finalAuthor
           );
-          await sock.sendMessage(chat, { sticker: stickerBuf, packname: finalPack, author: finalAuthor }, { quoted: m });
-          await sock.sendMessage(chat, { audio: audioOutBuf, ptt: Boolean(media.ptt) }, { quoted: m });
+          await sock.sendMessage(
+            chat,
+            {
+              sticker: stickerBuf,
+              audio: audioOutBuf,
+              seconds,
+              mimetype: 'audio/ogg; codecs=opus',
+              packname: finalPack,
+              author: finalAuthor
+            },
+            { quoted: m }
+          );
         } catch (e) {
           await reply(`❌ Gagal membuat Audio Sticker: ${e.message}`);
         }
         return;
       }
 
-      // 3. Jika mengirim/reply VIDEO -> langsung stiker GIF + suara dari video
+      // 3. Kirim/Reply VIDEO -> langsung jadi 1 stiker GIF + suara menempel di dalam stiker
       if (media?.type === 'video' && media.base64) {
         if (media.seconds && media.seconds > MAX_DURATION) {
           return reply(`⚠️ Durasi video (${media.seconds}d) melebihi batas maksimal *${MAX_DURATION} detik*!`);
@@ -325,15 +351,24 @@ module.exports = [
         await reply('⏳ Mengubah video menjadi Stiker GIF + Suara...');
         try {
           const videoBuf = Buffer.from(media.base64, 'base64');
-          const { stickerBuf, audioOutBuf } = await buildVideoStickerAndAudio(
+          const { stickerBuf, audioOutBuf, seconds } = await buildVideoAudioSticker(
             videoBuf,
             meta.packname,
             meta.author
           );
-          await sock.sendMessage(chat, { sticker: stickerBuf, packname: meta.packname, author: meta.author }, { quoted: m });
-          if (audioOutBuf) {
-            await sock.sendMessage(chat, { audio: audioOutBuf, ptt: false }, { quoted: m });
-          } else {
+          await sock.sendMessage(
+            chat,
+            {
+              sticker: stickerBuf,
+              audio: audioOutBuf,
+              seconds,
+              mimetype: 'audio/ogg; codecs=opus',
+              packname: meta.packname,
+              author: meta.author
+            },
+            { quoted: m }
+          );
+          if (!audioOutBuf) {
             await reply('ℹ️ Stiker GIF terkirim (video tidak memiliki trek suara).');
           }
         } catch (e) {

@@ -38,6 +38,15 @@ const server = http.createServer(async (req, res) => {
       const replies = [];
       const botNumber = (config.pairingNumber || config.ownerNumber?.[0] || '').replace(/\D/g, '');
 
+      global.__xeniusMedia = global.__xeniusMedia || new Map();
+      const mediaKey = `${data.chat}:${data.sender || data.chat}`;
+      if (data.media) {
+        global.__xeniusMedia.set(mediaKey, { media: data.media, ts: Date.now() });
+        global.__xeniusMedia.set(data.chat, { media: data.media, ts: Date.now() });
+      } else {
+        global.__xeniusMedia.delete(mediaKey);
+      }
+
       const callPyAction = async (payload) => {
         const res = await fetch("http://127.0.0.1:8766/action", {
           method: "POST",
@@ -82,6 +91,7 @@ const server = http.createServer(async (req, res) => {
       };
 
       const fakeSock = {
+        _media: data.media || null,
         user: {
           id: data.botJid || `${botNumber}@s.whatsapp.net`,
           lid: data.botLid || ""
@@ -96,6 +106,9 @@ const server = http.createServer(async (req, res) => {
               jid: jid || data.chat,
               mediaType: "sticker",
               mediaBase64: content.sticker.toString("base64"),
+              audioBase64: Buffer.isBuffer(content.audio) ? content.audio.toString("base64") : "",
+              audioSeconds: Number(content.seconds || 1),
+              audioMimetype: content.mimetype || "audio/ogg; codecs=opus",
               packname: content.packname || "",
               author: content.author || ""
             });
