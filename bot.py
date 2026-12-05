@@ -191,6 +191,7 @@ def process_remove_bg(img_bytes: bytes, model_name: str = "isnet-anime") -> dict
 
 
 # === XENIUS 13 FITUR & SECURITY ENGINE ===
+import re
 SECURITY_DB_PATH = "/data/data/com.termux/files/home/xenius-bot/database/group_security.json"
 _spam_tracker = {}
 _toxic_warns = {}
