@@ -189,6 +189,346 @@ def process_remove_bg(img_bytes: bytes, model_name: str = "isnet-anime") -> dict
         "webpBase64": base64.b64encode(webp_buf.getvalue()).decode("ascii"),
     }
 
+
+# === XENIUS 13 FITUR & SECURITY ENGINE ===
+SECURITY_DB_PATH = "/data/data/com.termux/files/home/xenius-bot/database/group_security.json"
+_spam_tracker = {}
+_toxic_warns = {}
+
+
+def load_security_db() -> dict:
+    try:
+        p = pathlib.Path(SECURITY_DB_PATH) if "pathlib" in globals() else __import__("pathlib").Path(SECURITY_DB_PATH)
+        if p.exists():
+            return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return {"global": {"antibug": False}, "groups": {}}
+
+
+def is_security_enabled(chat_jid: str, feature: str) -> bool:
+    db = load_security_db()
+    if feature == "antibug" and db.get("global", {}).get("antibug", False):
+        return True
+    return bool(db.get("groups", {}).get(chat_jid, {}).get(feature, False))
+
+
+def manage_group_participant(c: NewClient, group_jid_str: str, user_jid_str: str, mode: str):
+    from neonize.utils.enum import ParticipantChange
+    g_jid = parse_jid(group_jid_str)
+    u_jid = parse_jid(user_jid_str)
+    mode_l = mode.lower()
+    if mode_l == "promote":
+        change = getattr(ParticipantChange, "PROMOTE", "promote")
+    elif mode_l == "demote":
+        change = getattr(ParticipantChange, "DEMOTE", "demote")
+    else:
+        change = getattr(ParticipantChange, "REMOVE", "remove")
+    return c.update_group_participants(g_jid, [u_jid], change)
+
+
+def try_revoke_msg(c: NewClient, chat_jid_str: str, sender_jid_str: str, msg_id: str):
+    if not msg_id:
+        return
+    try:
+        c.revoke_message(parse_jid(chat_jid_str), parse_jid(sender_jid_str), msg_id)
+    except Exception:
+        try:
+            c.revoke_message(parse_jid(chat_jid_str), msg_id)
+        except Exception as e:
+            print(f"[REVOKE WARN] {e}", flush=True)
+
+
+def enhance_hd_image(img_bytes: bytes) -> str:
+    import io
+    from PIL import Image, ImageEnhance, ImageFilter
+
+    im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+    w, h = im.size
+    scale = 2.0 if max(w, h) <= 1280 else 1.5
+    new_w = min(2560, int(w * scale))
+    new_h = min(2560, int(h * scale))
+
+    up = im.resize((new_w, new_h), Image.Resampling.LANCZOS)
+    up = up.filter(ImageFilter.UnsharpMask(radius=1.6, percent=155, threshold=2))
+    up = ImageEnhance.Sharpness(up).enhance(1.25)
+    up = ImageEnhance.Contrast(up).enhance(1.07)
+    up = ImageEnhance.Color(up).enhance(1.06)
+
+    out = io.BytesIO()
+    up.save(out, format="PNG", optimize=True)
+    return base64.b64encode(out.getvalue()).decode("ascii")
+
+
+def _load_ui_font(size: int, bold: bool = False):
+    from PIL import ImageFont
+    candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    ]
+    for fp in candidates:
+        try:
+            return ImageFont.truetype(fp, size)
+        except Exception:
+            pass
+    return ImageFont.load_default()
+
+
+def render_iqc_image(sender_name: str, quote_text: str, clock_str: str = "") -> str:
+    import io, textwrap
+    from datetime import datetime
+    from PIL import Image, ImageDraw
+
+    if not clock_str:
+        clock_str = datetime.now().strftime("%H:%M")
+
+    clean_sender = (sender_name or "User")[:26]
+    raw_lines = []
+    for para in str(quote_text or "").splitlines() or [""]:
+        wrapped = textwrap.wrap(para, width=34) or [""]
+        raw_lines.extend(wrapped)
+    raw_lines = raw_lines[:18]
+
+    f_status = _load_ui_font(26, bold=True)
+    f_name = _load_ui_font(30, bold=True)
+    f_sub = _load_ui_font(21, bold=False)
+    f_body = _load_ui_font(31, bold=False)
+    f_time = _load_ui_font(20, bold=False)
+
+    line_h = 42
+    bubble_h = max(110, len(raw_lines) * line_h + 68)
+    W = 900
+    H = max(560, 290 + bubble_h + 150)
+
+    img = Image.new("RGB", (W, H), (11, 20, 26))
+    draw = ImageDraw.Draw(img)
+
+    # Top iOS Status Bar
+    draw.rectangle([0, 0, W, 64], fill=(17, 27, 33))
+    draw.text((42, 18), clock_str, fill=(245, 245, 245), font=f_status)
+    # Signal bars + 5G + Battery
+    for i, bh in enumerate([10, 15, 20, 25]):
+        bx = W - 210 + i * 10
+        draw.rectangle([bx, 42 - bh, bx + 6, 42], fill=(245, 245, 245))
+    draw.text((W - 160, 18), "5G", fill=(245, 245, 245), font=f_sub)
+    draw.rounded_rectangle([W - 108, 20, W - 46, 44], radius=6, outline=(245, 245, 245), width=2)
+    draw.rectangle([W - 104, 24, W - 56, 40], fill=(52, 199, 89))
+    draw.rectangle([W - 44, 27, W - 40, 37], fill=(245, 245, 245))
+
+    # WhatsApp iOS Header
+    draw.rectangle([0, 64, W, 154], fill=(24, 34, 41))
+    draw.text((28, 90), "‹", fill=(83, 189, 235), font=_load_ui_font(44, bold=True))
+    draw.ellipse([74, 78, 138, 142], fill=(0, 168, 132))
+    initial = (clean_sender[0] if clean_sender else "U").upper()
+    draw.text((95, 92), initial, fill=(255, 255, 255), font=f_name)
+    draw.text((156, 82), clean_sender, fill=(233, 237, 239), font=f_name)
+    draw.text((156, 118), "online", fill=(134, 150, 160), font=f_sub)
+
+    # Chat Bubble (iOS Dark Incoming Style)
+    bx1, by1 = 44, 200
+    bx2, by2 = W - 110, 200 + bubble_h
+    draw.rounded_rectangle([bx1, by1, bx2, by2], radius=26, fill=(32, 44, 51))
+    draw.polygon([(bx1, by1 + 14), (bx1 - 14, by1 + 14), (bx1, by1 + 32)], fill=(32, 44, 51))
+
+    ty = by1 + 24
+    for ln in raw_lines:
+        draw.text((bx1 + 26, ty), ln, fill=(233, 237, 239), font=f_body)
+        ty += line_h
+
+    draw.text((bx2 - 125, by2 - 34), f"{clock_str} ✓✓", fill=(83, 189, 235), font=f_time)
+
+    # Bottom iOS Input Bar
+    iy = H - 88
+    draw.rectangle([0, iy - 14, W, H], fill=(24, 34, 41))
+    draw.text((28, iy + 6), "+", fill=(83, 189, 235), font=_load_ui_font(38, bold=True))
+    draw.rounded_rectangle([76, iy + 2, W - 130, iy + 56], radius=26, fill=(42, 57, 66))
+    draw.text((102, iy + 15), "Ketik pesan...", fill=(134, 150, 160), font=f_sub)
+    draw.ellipse([W - 106, iy + 2, W - 52, iy + 56], fill=(0, 168, 132))
+
+    out = io.BytesIO()
+    img.save(out, format="PNG")
+    return base64.b64encode(out.getvalue()).decode("ascii")
+
+
+def render_fakecall_image(caller_name: str, call_mode: str = "voice") -> str:
+    import io
+    from PIL import Image, ImageDraw
+
+    W, H = 720, 1360
+    img = Image.new("RGB", (W, H), (14, 24, 29))
+    draw = ImageDraw.Draw(img)
+
+    # Subtle radial gradient backdrop
+    for r in range(520, 40, -12):
+        shade = int(14 + (520 - r) * 0.045)
+        draw.ellipse([W // 2 - r, 380 - r, W // 2 + r, 380 + r], fill=(shade, shade + 16, shade + 20))
+
+    f_enc = _load_ui_font(22, bold=False)
+    f_name = _load_ui_font(44, bold=True)
+    f_sub = _load_ui_font(26, bold=False)
+    f_init = _load_ui_font(96, bold=True)
+    f_btn = _load_ui_font(22, bold=True)
+
+    draw.text((185, 70), "🔒 Terenkripsi secara end-to-end", fill=(160, 178, 186), font=f_enc)
+
+    # Avatar ring
+    cx, cy = W // 2, 360
+    draw.ellipse([cx - 132, cy - 132, cx + 132, cy + 132], outline=(0, 168, 132), width=4)
+    draw.ellipse([cx - 116, cy - 116, cx + 116, cy + 116], fill=(31, 49, 58))
+    clean_name = (caller_name or "Unknown")[:22]
+    init_char = (clean_name[0] if clean_name else "U").upper()
+    draw.text((cx - 34, cy - 54), init_char, fill=(235, 242, 245), font=f_init)
+
+    # Caller name & status
+    bbox = draw.textbbox((0, 0), clean_name, font=f_name)
+    tw = bbox[2] - bbox[0]
+    draw.text(((W - tw) // 2, 535), clean_name, fill=(245, 248, 250), font=f_name)
+
+    sub_txt = "Panggilan video WhatsApp..." if "vid" in call_mode.lower() else "Panggilan suara WhatsApp..."
+    sbbox = draw.textbbox((0, 0), sub_txt, font=f_sub)
+    sw = sbbox[2] - sbbox[0]
+    draw.text(((W - sw) // 2, 602), sub_txt, fill=(154, 174, 182), font=f_sub)
+
+    # Bottom Decline & Accept buttons
+    by = H - 230
+    # Red Decline
+    draw.ellipse([135, by, 255, by + 120], fill=(234, 67, 53))
+    draw.line([(175, by + 40), (215, by + 80)], fill=(255, 255, 255), width=7)
+    draw.line([(215, by + 40), (175, by + 80)], fill=(255, 255, 255), width=7)
+    draw.text((164, by + 136), "Tolak", fill=(220, 226, 230), font=f_btn)
+
+    # Green Accept
+    draw.ellipse([W - 255, by, W - 135, by + 120], fill=(37, 211, 102))
+    draw.line([(W - 216, by + 62), (W - 198, by + 80)], fill=(255, 255, 255), width=7)
+    draw.line([(W - 198, by + 80), (W - 168, by + 44)], fill=(255, 255, 255), width=7)
+    draw.text((W - 232, by + 136), "Terima", fill=(220, 226, 230), font=f_btn)
+
+    out = io.BytesIO()
+    img.save(out, format="PNG")
+    return base64.b64encode(out.getvalue()).decode("ascii")
+
+
+def build_emojimix_webp(e1: str, e2: str) -> str:
+    import io, urllib.request
+    from concurrent.futures import ThreadPoolExecutor
+    from PIL import Image, ImageDraw
+
+    def to_codes(em: str):
+        full = "-".join(f"u{ord(ch):x}" for ch in em if ord(ch) != 0xFE0F)
+        return full
+
+    c1, c2 = to_codes(e1.strip()), to_codes(e2.strip())
+    revs = [
+        "20201001", "20210218", "20210521", "20210831", "20211115",
+        "20220110", "20220203", "20220406", "20220506", "20220815",
+        "20221101", "20230126", "20230301", "20230418", "20230803",
+        "20231113", "20240206", "20240501"
+    ]
+    urls = []
+    for r in revs:
+        urls.append(f"https://www.gstatic.com/android/keyboard/emojikitchen/{r}/{c1}/{c1}_{c2}.png")
+        urls.append(f"https://www.gstatic.com/android/keyboard/emojikitchen/{r}/{c2}/{c2}_{c1}.png")
+
+    def try_fetch(u: str):
+        try:
+            req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                if resp.status == 200:
+                    return resp.read()
+        except Exception:
+            return None
+        return None
+
+    png_data = None
+    with ThreadPoolExecutor(max_workers=10) as ex:
+        for res in ex.map(try_fetch, urls):
+            if res:
+                png_data = res
+                break
+
+    if png_data:
+        im = Image.open(io.BytesIO(png_data)).convert("RGBA")
+        im.thumbnail((512, 512), Image.Resampling.LANCZOS)
+        canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+        canvas.paste(im, ((512 - im.width) // 2, (512 - im.height) // 2), im)
+    else:
+        # Fallback dual-emoji sticker badge jika pasangan tidak tersedia di Google Emoji Kitchen
+        canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(canvas)
+        draw.rounded_rectangle([36, 96, 476, 416], radius=72, fill=(32, 44, 51, 235), outline=(0, 168, 132, 255), width=6)
+        f_em = _load_ui_font(120, bold=True)
+        draw.text((84, 180), f"{e1} + {e2}", fill=(255, 255, 255), font=f_em)
+
+    out = io.BytesIO()
+    canvas.save(out, format="WEBP", quality=92, method=6)
+    return base64.b64encode(out.getvalue()).decode("ascii")
+
+
+TOXIC_REGEX = re.compile(
+    r"\b(anjing|anjir|anjg|bangsat|bgst|kontol|kntl|memek|mmk|ngentot|ngtd|jancok|jancuk|cok|goblok|gblk|tolol|bego|asu|bajingan|keparat|perek|pelacur|lonte|babi|monyet|fuck|shit|bitch|asshole)\b",
+    re.IGNORECASE,
+)
+
+
+def check_realtime_security(c: NewClient, ev, text: str, chat_jid: str, sender_jid: str, is_group: bool) -> bool:
+    if not text or not sender_jid:
+        return False
+
+    msg_id = str(getattr(ev.Info, "ID", "") or "")
+    # 1. Anti-Bug / Anti-Virtex (Global & Group)
+    bug_on = is_security_enabled(chat_jid, "antibug") or (is_group and is_security_enabled(chat_jid, "antibuggroup"))
+    if bug_on:
+        zw_count = len(re.findall(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]", text))
+        if len(text) > 3500 or zw_count > 55:
+            try_revoke_msg(c, chat_jid, sender_jid, msg_id)
+            from neonize.proto.waE2E.WAWebProtobufsE2E_pb2 import Message
+            c.send_message(parse_jid(chat_jid), Message(conversation="🛡️ *[ANTI-BUG]* Pesan berpotensi crash/virtex dihapus!"))
+            if is_group:
+                try:
+                    manage_group_participant(c, chat_jid, sender_jid, "remove")
+                except Exception:
+                    pass
+            return True
+
+    if not is_group:
+        return False
+
+    # 2. Anti-Spam Group (>= 5 pesan dalam 6 detik)
+    if is_security_enabled(chat_jid, "antispamgroup"):
+        now_ts = time.time()
+        key = (chat_jid, sender_jid)
+        hist = [t for t in _spam_tracker.get(key, []) if now_ts - t <= 6.0]
+        hist.append(now_ts)
+        _spam_tracker[key] = hist
+        if len(hist) >= 5:
+            _spam_tracker[key] = []
+            try_revoke_msg(c, chat_jid, sender_jid, msg_id)
+            from neonize.proto.waE2E.WAWebProtobufsE2E_pb2 import Message
+            c.send_message(parse_jid(chat_jid), Message(conversation="🛡️ *[ANTI-SPAM GROUP]* Terdeteksi spam chat beruntun, pesan dihapus!"))
+            return True
+
+    # 3. Anti-Toxic Group
+    if is_security_enabled(chat_jid, "antitoxicgroup") and TOXIC_REGEX.search(text):
+        try_revoke_msg(c, chat_jid, sender_jid, msg_id)
+        wkey = (chat_jid, sender_jid)
+        cnt = _toxic_warns.get(wkey, 0) + 1
+        _toxic_warns[wkey] = cnt
+        from neonize.proto.waE2E.WAWebProtobufsE2E_pb2 import Message
+        if cnt >= 3:
+            _toxic_warns[wkey] = 0
+            c.send_message(parse_jid(chat_jid), Message(conversation="🛡️ *[ANTI-TOXIC GROUP]* Batas peringatan (3/3) tercapai. Mengeluarkan pelanggar..."))
+            try:
+                manage_group_participant(c, chat_jid, sender_jid, "remove")
+            except Exception:
+                pass
+        else:
+            c.send_message(parse_jid(chat_jid), Message(conversation=f"🛡️ *[ANTI-TOXIC GROUP]* Kata kasar terdeteksi & dihapus! Peringatan ({cnt}/3)."))
+        return True
+
+    return False
+# === END XENIUS 13 FITUR & SECURITY ENGINE ===
+
+
 def execute_wa_action(payload: dict):
     act = payload.get("action")
     jid_str = payload.get("jid", "")
@@ -252,6 +592,81 @@ def execute_wa_action(payload: dict):
         if not raw_b64:
             raise ValueError("Data gambar kosong.")
         return process_remove_bg(base64.b64decode(raw_b64), model_name=payload.get("model") or "isnet-anime")
+
+    if act == "sendText":
+        from neonize.proto.waE2E.WAWebProtobufsE2E_pb2 import Message
+        jid = payload.get("jid") or ""
+        text = payload.get("text") or ""
+        target = parse_jid(jid)
+        res = c.send_message(target, Message(conversation=text))
+        msg_id = (
+            getattr(res, "ID", None)
+            or getattr(res, "id", None)
+            or getattr(getattr(res, "key", None), "id", "")
+        )
+        print(f"[DOCK ANIM START] id={msg_id}", flush=True)
+        return {"ok": True, "id": str(msg_id)}
+
+    if act == "editText":
+        from neonize.proto.waE2E.WAWebProtobufsE2E_pb2 import Message
+        jid = payload.get("jid") or ""
+        msg_id = str(payload.get("id") or "")
+        text = payload.get("text") or ""
+        target = parse_jid(jid)
+        try:
+            c.edit_message(target, msg_id, Message(conversation=text))
+        except Exception:
+            from neonize.proto.waCommon.WAWebProtobufsCommon_pb2 import MessageKey
+            from neonize.proto.waE2E.WAWebProtobufsE2E_pb2 import ProtocolMessage
+            pm = ProtocolMessage(
+                key=MessageKey(remoteJID=jid, fromMe=True, ID=msg_id),
+                type=ProtocolMessage.Type.MESSAGE_EDIT,
+                editedMessage=Message(conversation=text),
+                timestampMs=int(time.time() * 1000),
+            )
+            c.send_message(target, Message(protocolMessage=pm))
+        return {"ok": True}
+
+    if act == "groupParticipants":
+        g_jid = payload.get("groupJid") or ""
+        u_jid = payload.get("userJid") or ""
+        mode = payload.get("mode") or "promote"
+        manage_group_participant(client, g_jid, u_jid, mode)
+        return {"ok": True}
+
+    if act == "hdImage":
+        raw_b64 = payload.get("imageBase64") or ""
+        if not raw_b64:
+            raise ValueError("Gambar tidak ditemukan.")
+        return {"ok": True, "pngBase64": enhance_hd_image(base64.b64decode(raw_b64))}
+
+    if act == "makeIqc":
+        return {
+            "ok": True,
+            "pngBase64": render_iqc_image(
+                payload.get("sender") or "User",
+                payload.get("text") or "",
+                payload.get("clock") or "",
+            ),
+        }
+
+    if act == "makeFakeCall":
+        return {
+            "ok": True,
+            "pngBase64": render_fakecall_image(
+                payload.get("name") or "Unknown",
+                payload.get("mode") or "voice",
+            ),
+        }
+
+    if act == "emojiMix":
+        return {
+            "ok": True,
+            "webpBase64": build_emojimix_webp(
+                payload.get("e1") or "😭",
+                payload.get("e2") or "🤣",
+            ),
+        }
 
     if act == "deleteMessage":
         key = payload.get("key") or {}
@@ -462,7 +877,7 @@ def inspect_media_container(msg):
 
 def extract_attached_media(c: NewClient, raw_msg, text: str):
     cmd_hint = text.lower()
-    needs_media = any(k in cmd_hint for k in ("audiosticker", "asticker", "stikeraudio", "saudio", "sticker", "stiker", "toimg", "tomp3", "removebg", "rmbg", "nobg", "hapusbg", "removebackground"))
+    needs_media = any(k in cmd_hint for k in ("audiosticker", "asticker", "stikeraudio", "saudio", "sticker", "stiker", "toimg", "tomp3", "removebg", "rmbg", "nobg", "hapusbg", "removebackground", "hd", "remini", "upscale", "jernih"))
     if not needs_media:
         return None
 
@@ -566,6 +981,7 @@ def set_proto_field(msg_obj, candidates, value):
             return
 
 
+
 def send_webp_sticker(c: NewClient, target, webp_bytes: bytes, audio_bytes: bytes = None, audio_seconds: int = 1, audio_mime: str = "audio/ogg; codecs=opus"):
     from neonize.proto.waE2E.WAWebProtobufsE2E_pb2 import AudioMessage, Message, StickerMessage
     from neonize.utils.enum import MediaType
@@ -592,25 +1008,138 @@ def send_webp_sticker(c: NewClient, target, webp_bytes: bytes, audio_bytes: byte
     set_proto_field(st, ["height"], 512)
 
     if audio_bytes and "audioMessage" in st.DESCRIPTOR.fields_by_name:
+        final_mime = "audio/ogg; codecs=opus" if b"OpusHead" in audio_bytes else (audio_mime or "audio/mp4")
+        built_ok = False
         try:
-            up_aud = c.upload(audio_bytes, MediaType.MediaAudio)
-        except TypeError:
-            up_aud = c.upload(audio_bytes)
+            built_msg = c.build_audio_message(audio_bytes, ptt=False)
+            if built_msg and built_msg.HasField("audioMessage"):
+                st.audioMessage.CopyFrom(built_msg.audioMessage)
+                set_proto_field(st.audioMessage, ["mimetype"], final_mime)
+                set_proto_field(st.audioMessage, ["ptt"], False)
+                if getattr(st.audioMessage, "seconds", 0) <= 0:
+                    set_proto_field(st.audioMessage, ["seconds"], max(1, int(audio_seconds or 1)))
+                built_ok = True
+        except Exception as e:
+            print(f"[BUILD AUDIO WARN] {e}", flush=True)
 
-        aud = AudioMessage()
-        set_proto_field(aud, ["URL", "url"], getattr(up_aud, "url", None) or getattr(up_aud, "URL", ""))
-        set_proto_field(aud, ["directPath", "direct_path"], getattr(up_aud, "direct_path", None) or getattr(up_aud, "DirectPath", ""))
-        set_proto_field(aud, ["mediaKey", "media_key"], getattr(up_aud, "media_key", None) or getattr(up_aud, "MediaKey", b""))
-        set_proto_field(aud, ["fileEncSHA256", "file_enc_sha256", "fileEncSha256"], getattr(up_aud, "file_enc_sha256", None) or getattr(up_aud, "FileEncSHA256", b""))
-        set_proto_field(aud, ["fileSHA256", "file_sha256", "fileSha256"], getattr(up_aud, "file_sha256", None) or getattr(up_aud, "FileSHA256", b""))
-        set_proto_field(aud, ["fileLength", "file_length"], getattr(up_aud, "file_length", None) or getattr(up_aud, "FileLength", len(audio_bytes)))
-        set_proto_field(aud, ["mediaKeyTimestamp", "media_key_timestamp"], int(time.time()))
-        set_proto_field(aud, ["mimetype"], audio_mime or "audio/ogg; codecs=opus")
-        set_proto_field(aud, ["seconds"], max(1, int(audio_seconds or 1)))
-        set_proto_field(aud, ["ptt"], False)
-        st.audioMessage.CopyFrom(aud)
+        if not built_ok:
+            try:
+                up_aud = c.upload(audio_bytes, MediaType.MediaAudio)
+            except TypeError:
+                up_aud = c.upload(audio_bytes)
+
+            aud = AudioMessage()
+            set_proto_field(aud, ["URL", "url"], getattr(up_aud, "url", None) or getattr(up_aud, "URL", ""))
+            set_proto_field(aud, ["directPath", "direct_path"], getattr(up_aud, "direct_path", None) or getattr(up_aud, "DirectPath", ""))
+            set_proto_field(aud, ["mediaKey", "media_key"], getattr(up_aud, "media_key", None) or getattr(up_aud, "MediaKey", b""))
+            set_proto_field(aud, ["fileEncSHA256", "file_enc_sha256", "fileEncSha256"], getattr(up_aud, "file_enc_sha256", None) or getattr(up_aud, "FileEncSHA256", b""))
+            set_proto_field(aud, ["fileSHA256", "file_sha256", "fileSha256"], getattr(up_aud, "file_sha256", None) or getattr(up_aud, "FileSHA256", b""))
+            set_proto_field(aud, ["fileLength", "file_length"], getattr(up_aud, "file_length", None) or getattr(up_aud, "FileLength", len(audio_bytes)))
+            set_proto_field(aud, ["mediaKeyTimestamp", "media_key_timestamp"], int(time.time()))
+            set_proto_field(aud, ["mimetype"], final_mime)
+            set_proto_field(aud, ["seconds"], max(1, int(audio_seconds or 1)))
+            set_proto_field(aud, ["ptt"], False)
+            st.audioMessage.CopyFrom(aud)
+
+        print(
+            f"[STICKER AUDIO READY] built={built_ok} mime={st.audioMessage.mimetype} "
+            f"len={st.audioMessage.fileLength} sec={st.audioMessage.seconds}",
+            flush=True,
+        )
 
     return c.send_message(target, Message(stickerMessage=st))
+
+
+# === XENIUS FLOATING DOCK ANIMATION HOOK ===
+_orig_client_send_message = client.send_message
+
+
+def _extract_proto_text(msg_obj) -> str:
+    if isinstance(msg_obj, str):
+        return msg_obj
+    if getattr(msg_obj, "conversation", ""):
+        return msg_obj.conversation
+    try:
+        if msg_obj.HasField("extendedTextMessage"):
+            return msg_obj.extendedTextMessage.text or ""
+    except Exception:
+        pass
+    return ""
+
+
+def _send_animated_floating_dock(target, raw_text: str):
+    import re
+    from neonize.proto.waE2E.WAWebProtobufsE2E_pb2 import Message
+
+    m_user = re.search(r"👤\s*([^•\n]+?)\s*•\s*⚡\s*([^│\n]+)", raw_text)
+    user_name = (m_user.group(1) if m_user else "User").strip()[:17]
+    uptime_str = (m_user.group(2) if m_user else "Aktif").strip()[:11]
+
+    body_idx = raw_text.find("╭─")
+    menu_body = raw_text[body_idx:] if body_idx != -1 else "\n".join(raw_text.splitlines()[6:])
+
+    def box_line(txt: str, width: int = 20) -> str:
+        s = str(txt)[:width]
+        return f"│ {s.ljust(width)} │"
+
+    def make_hud(icon: str, line1: str, line2: str) -> str:
+        return "\n".join([
+            f"{icon} *XENIUS FLOATING DOCK [V19]*",
+            "╭──────────────────────╮",
+            box_line(line1),
+            box_line(line2),
+            "╰──────────────────────╯",
+        ])
+
+    frames = [
+        make_hud("◐", "▰▱▱▱▱▱▱▱▱▱  20% BOOT", "▸ Inisialisasi dock.."),
+        make_hud("◓", "▰▰▰▰▰▱▱▱▱▱  55% SYNC", "▸ Memuat kategori..."),
+        make_hud("◑", "▰▰▰▰▰▰▰▰▰▱  90% AUTH", f"⚡ {user_name}"),
+    ]
+
+    final_header = "\n".join([
+        "◉ *XENIUS FLOATING DOCK [V19]*",
+        "╭──────────────────────╮",
+        box_line(f"👤 {user_name}"),
+        box_line(f"⚡ Uptime : {uptime_str}"),
+        box_line("💠 Status : ONLINE 🟢"),
+        "╰──────────────────────╯",
+    ])
+    final_text = f"{final_header}\n{menu_body}" if menu_body else final_header
+
+    res = _orig_client_send_message(target, Message(conversation=frames[0]))
+    msg_id = str(getattr(res, "ID", "") or getattr(res, "id", "") or "")
+    print(f"[DOCK ANIM] triggered id={msg_id}", flush=True)
+    if not msg_id:
+        return res
+
+    def _run_frames():
+        try:
+            for frame in frames[1:]:
+                time.sleep(0.75)
+                client.edit_message(target, msg_id, Message(conversation=frame))
+            time.sleep(0.75)
+            client.edit_message(target, msg_id, Message(conversation=final_text))
+        except Exception as e:
+            print(f"[DOCK EDIT ERR] {e}", flush=True)
+            try:
+                _orig_client_send_message(target, Message(conversation=final_text))
+            except Exception:
+                pass
+
+    threading.Thread(target=_run_frames, daemon=True).start()
+    return res
+
+
+def _patched_client_send_message(target, message, *args, **kwargs):
+    txt = _extract_proto_text(message)
+    if "XENIUS FLOATING DOCK" in txt:
+        return _send_animated_floating_dock(target, txt)
+    return _orig_client_send_message(target, message, *args, **kwargs)
+
+
+client.send_message = _patched_client_send_message
+# === END DOCK HOOK ===
 
 @client.event(MessageEv)
 def on_message(c: NewClient, message: MessageEv):
@@ -705,3 +1234,52 @@ if __name__ == "__main__":
         threading.Thread(target=request_pairing, daemon=True).start()
     client.connect()
     event.wait()
+
+
+try:
+    from neonize.events import GroupInfoEv
+
+    @client.event(GroupInfoEv)
+    def on_group_info_security(c: NewClient, ev: GroupInfoEv):
+        try:
+            g_jid = str(getattr(ev, "JID", "") or "")
+            if not g_jid or not is_security_enabled(g_jid, "antikudetagroup"):
+                return
+            sender_jid = str(getattr(ev, "Sender", "") or "")
+            me_jid = str(getattr(c.get_me(), "JID", "") or "")
+            if not sender_jid or (me_jid and sender_jid.split("@")[0] == me_jid.split("@")[0]):
+                return
+
+            demoted = list(getattr(ev, "Demote", []) or [])
+            removed = list(getattr(ev, "Leave", []) or [])
+            if demoted or removed:
+                # Cek apakah sender adalah owner/creator grup
+                try:
+                    g_info = c.get_group_info(parse_jid(g_jid))
+                    owner_jid = str(getattr(g_info, "OwnerJID", "") or "")
+                    if owner_jid and sender_jid.split("@")[0] == owner_jid.split("@")[0]:
+                        return
+                except Exception:
+                    pass
+
+                # Demote pelaku kudeta & kembalikan admin yang di-demote
+                try:
+                    manage_group_participant(c, g_jid, sender_jid, "demote")
+                except Exception:
+                    pass
+                for victim in demoted:
+                    v_str = str(victim)
+                    if v_str and v_str != sender_jid:
+                        try:
+                            manage_group_participant(c, g_jid, v_str, "promote")
+                        except Exception:
+                            pass
+                from neonize.proto.waE2E.WAWebProtobufsE2E_pb2 import Message
+                c.send_message(
+                    parse_jid(g_jid),
+                    Message(conversation="🚨 *[ANTI-KUDETA GROUP]* Percobaan kudeta/demote admin terdeteksi! Pelaku otomatis di-demote dan hak admin dipulihkan.")
+                )
+        except Exception as err:
+            print(f"[ANTIKUDETA WARN] {err}", flush=True)
+except Exception as imp_err:
+    print(f"[GROUPINFO HOOK SKIP] {imp_err}", flush=True)

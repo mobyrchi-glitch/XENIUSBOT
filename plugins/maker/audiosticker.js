@@ -104,25 +104,50 @@ function addWebpExif(webpBuffer, packname, author) {
 
 async function encodeOpusAudio(inputPath, outDir) {
   const oggOut = path.join(outDir, 'sticker_audio.ogg');
+  const m4aOut = path.join(outDir, 'sticker_audio.m4a');
+  const opusArgs = [
+    '-y', '-i', inputPath,
+    '-t', String(MAX_DURATION),
+    '-vn', '-c:a', 'libopus', '-b:a', '48k', '-ar', '48000', '-ac', '1',
+    '-f', 'ogg',
+    oggOut
+  ];
+
+  for (const useProot of [true, false]) {
+    try {
+      if (useProot) {
+        await new Promise((resolve, reject) => {
+          execFile('proot-distro', ['login', 'ubuntu', '--', 'ffmpeg', ...opusArgs], { maxBuffer: 25 * 1024 * 1024 }, (err) => {
+            if (err) return reject(err);
+            resolve();
+          });
+        });
+      } else {
+        await runFfmpeg(opusArgs);
+      }
+      if (fs.existsSync(oggOut)) {
+        const buf = fs.readFileSync(oggOut);
+        if (buf.length >= 256 && buf.includes(Buffer.from('OpusHead'))) {
+          return { buffer: buf, mimetype: 'audio/ogg; codecs=opus' };
+        }
+      }
+    } catch {}
+  }
+
   try {
     await runFfmpeg([
       '-y', '-i', inputPath,
       '-t', String(MAX_DURATION),
-      '-vn', '-c:a', 'libopus', '-b:a', '48k', '-ar', '48000', '-ac', '1',
-      oggOut
+      '-vn', '-c:a', 'aac', '-b:a', '64k', '-ar', '44100', '-ac', '1',
+      '-movflags', '+faststart', '-f', 'mp4',
+      m4aOut
     ]);
-  } catch {
-    await runFfmpeg([
-      '-y', '-i', inputPath,
-      '-t', String(MAX_DURATION),
-      '-vn', '-c:a', 'libvorbis', '-q:a', '3', '-ar', '44100', '-ac', '1',
-      oggOut
-    ]);
-  }
-  if (!fs.existsSync(oggOut) || fs.statSync(oggOut).size < 256) {
-    return null;
-  }
-  return fs.readFileSync(oggOut);
+    if (fs.existsSync(m4aOut) && fs.statSync(m4aOut).size >= 256) {
+      return { buffer: fs.readFileSync(m4aOut), mimetype: 'audio/mp4' };
+    }
+  } catch {}
+
+  return null;
 }
 
 function makeTempDir() {
@@ -169,7 +194,8 @@ async function buildPhotoAudioSticker(photoBuf, audioBuf, packname, author) {
     const stickerBuf = addWebpExif(fs.readFileSync(webpOut), packname, author);
     return {
       stickerBuf,
-      audioOutBuf: encodedAudio,
+      audioOutBuf: encodedAudio.buffer,
+      audioMimetype: encodedAudio.mimetype,
       seconds: Math.min(MAX_DURATION, Math.max(1, Math.round(duration || 1)))
     };
   } finally {
@@ -217,13 +243,19 @@ async function buildVideoAudioSticker(videoBuf, packname, author) {
 
     const stickerBuf = addWebpExif(rawWebp, packname, author);
     let audioOutBuf = null;
+    let audioMimetype = 'audio/ogg; codecs=opus';
     try {
-      audioOutBuf = await encodeOpusAudio(vidIn, dir);
+      const enc = await encodeOpusAudio(vidIn, dir);
+      if (enc) {
+        audioOutBuf = enc.buffer;
+        audioMimetype = enc.mimetype;
+      }
     } catch (_) {}
 
     return {
       stickerBuf,
       audioOutBuf,
+      audioMimetype,
       seconds: Math.min(MAX_DURATION, Math.max(1, Math.round(duration || 1)))
     };
   } finally {
@@ -318,7 +350,7 @@ module.exports = [
         await reply('⏳ Membuat Audio Sticker (Foto + Audio)...');
         try {
           const audioBuf = Buffer.from(media.base64, 'base64');
-          const { stickerBuf, audioOutBuf, seconds } = await buildPhotoAudioSticker(
+          const { stickerBuf, audioOutBuf, audioMimetype, seconds } = await buildPhotoAudioSticker(
             existing.photoBuf,
             audioBuf,
             finalPack,
@@ -330,7 +362,7 @@ module.exports = [
               sticker: stickerBuf,
               audio: audioOutBuf,
               seconds,
-              mimetype: 'audio/ogg; codecs=opus',
+              mimetype: audioMimetype,
               packname: finalPack,
               author: finalAuthor
             },
@@ -351,7 +383,7 @@ module.exports = [
         await reply('⏳ Mengubah video menjadi Stiker GIF + Suara...');
         try {
           const videoBuf = Buffer.from(media.base64, 'base64');
-          const { stickerBuf, audioOutBuf, seconds } = await buildVideoAudioSticker(
+          const { stickerBuf, audioOutBuf, audioMimetype, seconds } = await buildVideoAudioSticker(
             videoBuf,
             meta.packname,
             meta.author
@@ -362,7 +394,7 @@ module.exports = [
               sticker: stickerBuf,
               audio: audioOutBuf,
               seconds,
-              mimetype: 'audio/ogg; codecs=opus',
+              mimetype: audioMimetype,
               packname: meta.packname,
               author: meta.author
             },
