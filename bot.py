@@ -63,6 +63,132 @@ def get_bot_ids(c: NewClient):
     return ids
 
 
+_rembg_sessions = {}
+
+
+def get_rembg_session(model_name: str = "isnet-anime"):
+    if model_name not in _rembg_sessions:
+        os.environ["ORT_LOGGING_LEVEL"] = "3"
+        from rembg import new_session
+        try:
+            _rembg_sessions[model_name] = new_session(model_name, providers=["CPUExecutionProvider"])
+        except Exception as e:
+            print(f"[REMBG MODEL WARN] {model_name}: {e}, fallback ke u2netp", flush=True)
+            _rembg_sessions[model_name] = new_session("u2netp", providers=["CPUExecutionProvider"])
+    return _rembg_sessions[model_name]
+
+
+def preload_rembg():
+    try:
+        get_rembg_session("isnet-anime")
+        print("[REMBG] Model isnet-anime siap di CPU!", flush=True)
+    except Exception as e:
+        print(f"[REMBG PRELOAD WARN] {e}", flush=True)
+
+
+def refine_alpha_mask(mask_arr, rgb_arr):
+    import numpy as np
+    from scipy.ndimage import binary_erosion, gaussian_filter, label
+
+    alpha = mask_arr.astype(np.float32) / 255.0
+
+    # Kunci 100% area karakter yang solid agar wajah, rambut, dan baju putih tidak pernah berlubang
+    solid_fg = alpha >= 0.85
+    fg = alpha >= 0.50
+    outer_bg = alpha < 0.05
+
+    # Bersihkan sisa background hanya pada area tepi/celah yang tidak solid (alpha < 0.85)
+    if np.count_nonzero(outer_bg) > (alpha.size * 0.03):
+        bg_pixels = rgb_arr[outer_bg]
+        bg_std = float(np.std(bg_pixels, axis=0).mean())
+        if bg_std < 25.0:
+            bg_rgb = np.median(bg_pixels, axis=0)
+            color_dist = np.linalg.norm(rgb_arr - bg_rgb, axis=2)
+            uncertain_bg = (~solid_fg) & (color_dist <= 28.0)
+            fg[uncertain_bg] = False
+
+    fg = fg | solid_fg
+
+    # Tambal hanya lubang noise mikro (< 20 piksel) di dalam siluet
+    labeled_h, num_h = label(~fg)
+    if num_h > 0:
+        h_counts = np.bincount(labeled_h.ravel())
+        tiny_holes = np.isin(labeled_h, np.where((h_counts > 0) & (h_counts < 20))[0])
+        fg = fg | tiny_holes
+
+    fg_inner = binary_erosion(fg, structure=np.ones((3, 3), dtype=bool), border_value=0)
+    base_alpha = np.where(fg_inner, 1.0, np.where(fg, 0.55, 0.0))
+    smooth = gaussian_filter(base_alpha, sigma=0.55)
+    final_alpha = np.where(fg_inner, 1.0, np.where(fg, smooth, 0.0))
+
+    return np.clip(final_alpha * 255.0, 0, 255).astype(np.uint8)
+
+
+def process_remove_bg(img_bytes: bytes, model_name: str = "isnet-anime") -> dict:
+    import io
+    import numpy as np
+    from PIL import Image
+
+    im_orig = Image.open(io.BytesIO(img_bytes)).convert("RGBA")
+    orig_w, orig_h = im_orig.size
+    rgb_orig = np.array(im_orig.convert("RGB"), dtype=np.float32)
+
+    im_work = im_orig.copy()
+    if max(im_work.size) > 1024:
+        im_work.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+
+    in_buf = io.BytesIO()
+    im_work.save(in_buf, format="PNG")
+    prepared_bytes = in_buf.getvalue()
+
+    try:
+        from rembg import remove
+        session = get_rembg_session(model_name)
+        try:
+            mask_bytes = remove(
+                prepared_bytes,
+                session=session,
+                only_mask=True,
+                alpha_matting=True,
+                alpha_matting_foreground_threshold=230,
+                alpha_matting_background_threshold=20,
+                alpha_matting_erode_size=6,
+            )
+        except Exception:
+            mask_bytes = remove(prepared_bytes, session=session, only_mask=True)
+
+        mask_im = Image.open(io.BytesIO(mask_bytes)).convert("L")
+        if mask_im.size != (orig_w, orig_h):
+            mask_im = mask_im.resize((orig_w, orig_h), Image.Resampling.LANCZOS)
+
+        refined_arr = refine_alpha_mask(np.array(mask_im), rgb_orig)
+        refined_mask = Image.fromarray(refined_arr, mode="L")
+
+        out_im = im_orig.copy()
+        out_im.putalpha(refined_mask)
+        out_buf = io.BytesIO()
+        out_im.save(out_buf, format="PNG")
+        out_png = out_buf.getvalue()
+    except Exception as e:
+        print(f"[REMBG FALLBACK] {e}", flush=True)
+        out_buf = io.BytesIO()
+        im_orig.save(out_buf, format="PNG")
+        out_png = out_buf.getvalue()
+
+    im_rgba = Image.open(io.BytesIO(out_png)).convert("RGBA")
+    im_rgba.thumbnail((512, 512), Image.Resampling.LANCZOS)
+    canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+    offset = ((512 - im_rgba.width) // 2, (512 - im_rgba.height) // 2)
+    canvas.paste(im_rgba, offset, im_rgba)
+    webp_buf = io.BytesIO()
+    canvas.save(webp_buf, format="WEBP", quality=92, method=6)
+
+    return {
+        "ok": True,
+        "pngBase64": base64.b64encode(out_png).decode("ascii"),
+        "webpBase64": base64.b64encode(webp_buf.getvalue()).decode("ascii"),
+    }
+
 def execute_wa_action(payload: dict):
     act = payload.get("action")
     jid_str = payload.get("jid", "")
@@ -120,6 +246,12 @@ def execute_wa_action(payload: dict):
     if act == "groupLeave":
         client.leave_group(target)
         return {"ok": True}
+
+    if act == "removeBg":
+        raw_b64 = payload.get("imageBase64") or ""
+        if not raw_b64:
+            raise ValueError("Data gambar kosong.")
+        return process_remove_bg(base64.b64decode(raw_b64), model_name=payload.get("model") or "isnet-anime")
 
     if act == "deleteMessage":
         key = payload.get("key") or {}
@@ -330,7 +462,7 @@ def inspect_media_container(msg):
 
 def extract_attached_media(c: NewClient, raw_msg, text: str):
     cmd_hint = text.lower()
-    needs_media = any(k in cmd_hint for k in ("audiosticker", "asticker", "stikeraudio", "saudio", "sticker", "stiker", "toimg", "tomp3"))
+    needs_media = any(k in cmd_hint for k in ("audiosticker", "asticker", "stikeraudio", "saudio", "sticker", "stiker", "toimg", "tomp3", "removebg", "rmbg", "nobg", "hapusbg", "removebackground"))
     if not needs_media:
         return None
 
@@ -516,7 +648,7 @@ def on_message(c: NewClient, message: MessageEv):
                 "media": media_payload,
                 **gctx,
             },
-            timeout=90,
+            timeout=300,
         )
         data = resp.json()
 
@@ -568,6 +700,7 @@ def on_message(c: NewClient, message: MessageEv):
 
 if __name__ == "__main__":
     threading.Thread(target=start_action_server, daemon=True).start()
+    threading.Thread(target=preload_rembg, daemon=True).start()
     if not is_paired(SESSION_DB):
         threading.Thread(target=request_pairing, daemon=True).start()
     client.connect()
