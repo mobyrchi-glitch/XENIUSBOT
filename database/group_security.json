@@ -1,0 +1,11 @@
+{
+  "global": {
+    "antibug": true
+  },
+  "groups": {
+    "120363431780802624@g.us": {
+      "antikudetagroup": true,
+      "antitoxicgroup": true
+    }
+  }
+}

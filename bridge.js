@@ -1,3 +1,5 @@
+
+
 const http = require('http');
 const config = require('./config');
 const { handleMessage, plugins } = require('./handler');
@@ -111,6 +113,25 @@ const server = http.createServer(async (req, res) => {
               audioMimetype: content.mimetype || "audio/ogg; codecs=opus",
               packname: content.packname || "",
               author: content.author || ""
+            });
+            return { key: { id: `py_${Date.now()}_${Math.random().toString(36).slice(2, 7)}` } };
+          }
+          if (content && typeof content === "object" && Buffer.isBuffer(content.image)) {
+            replies.push({
+              jid: jid || data.chat,
+              mediaType: "image",
+              mediaBase64: content.image.toString("base64"),
+              caption: content.caption || ""
+            });
+            return { key: { id: `py_${Date.now()}_${Math.random().toString(36).slice(2, 7)}` } };
+          }
+          if (content && typeof content === "object" && Buffer.isBuffer(content.document)) {
+            replies.push({
+              jid: jid || data.chat,
+              mediaType: "document",
+              mediaBase64: content.document.toString("base64"),
+              fileName: content.fileName || "removebg.png",
+              caption: content.caption || ""
             });
             return { key: { id: `py_${Date.now()}_${Math.random().toString(36).slice(2, 7)}` } };
           }

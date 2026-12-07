@@ -60,12 +60,12 @@ module.exports = [
     const py = [
       'import os, zipfile, sys',
       'root, out = sys.argv[1], sys.argv[2]',
-      'skip = {"node_modules", "session", ".git", ".npm"}',
+      'skip = {"node_modules", "session", ".git", ".npm", "target"}',
       'with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:',
       '    for r, dirs, files in os.walk(root):',
       '        dirs[:] = [d for d in dirs if d not in skip and not d.startswith("session_backup")]',
       '        for fn in files:',
-      '            if fn.endswith(".zip"): continue',
+      '            if fn.endswith((".zip", ".so", ".bak")) or ".sqlite3" in fn: continue',
       '            fp = os.path.join(r, fn)',
       '            zf.write(fp, os.path.join("xenius-bot", os.path.relpath(fp, root)))'
     ].join('\n');
@@ -73,7 +73,7 @@ module.exports = [
     await new Promise((resolve, reject) => {
       exec(`python3 -c "import base64;exec(base64.b64decode('${b64}'))" "${rootDir}" "${outZip}"`, { timeout: 30000 }, (err) => {
         if (err) {
-          exec(`cd "${path.dirname(rootDir)}" && zip -rq "${outZip}" "${path.basename(rootDir)}" -x "*/node_modules/*" "*/session/*" "*/session_backup*/*" "*.zip"`, { timeout: 30000 }, (err2) => {
+          exec(`cd "${path.dirname(rootDir)}" && zip -rq "${outZip}" "${path.basename(rootDir)}" -x "*/node_modules/*" "*/.git/*" "*/xenius-core/target/*" "*/whatsmeow-ffi/*.so" "*.sqlite3*" "*/.git/*" "*/xenius-core/target/*" "*/whatsmeow-ffi/*.so" "*.sqlite3*" "*/session/*" "*/session_backup*/*" "*.zip"`, { timeout: 30000 }, (err2) => {
             if (err2) reject(new Error('Gagal membuat ZIP backup.'));
             else resolve();
           });

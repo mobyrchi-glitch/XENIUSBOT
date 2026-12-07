@@ -1,7 +1,16 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { execFile } = require('child_process');
+const { execFile, execFileSync } = require('child_process');
+
+const HAS_LOCAL_FFMPEG = (() => {
+  try {
+    execFileSync('ffmpeg', ['-version'], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+})();
 
 function gifToAnimatedWebp(gifBuf) {
   return new Promise((resolve, reject) => {
@@ -10,7 +19,7 @@ function gifToAnimatedWebp(gifBuf) {
     const outWebp = path.join(dir, 'wink.webp');
     fs.writeFileSync(inGif, gifBuf);
 
-    const args = [
+    const ffArgs = [
       '-y', '-i', inGif,
       '-vf', 'fps=12,scale=320:320:force_original_aspect_ratio=decrease,pad=320:320:(ow-iw)/2:(oh-ih)/2:color=0x00000000',
       '-vcodec', 'libwebp',
@@ -21,13 +30,15 @@ function gifToAnimatedWebp(gifBuf) {
       outWebp
     ];
 
-    execFile('ffmpeg', args, { maxBuffer: 15 * 1024 * 1024 }, (err) => {
+    const bin = HAS_LOCAL_FFMPEG ? 'ffmpeg' : 'proot-distro';
+    const args = HAS_LOCAL_FFMPEG ? ffArgs : ['login', 'ubuntu', '--', 'ffmpeg', ...ffArgs];
+
+    execFile(bin, args, { maxBuffer: 15 * 1024 * 1024 }, (err) => {
       try {
         if (err || !fs.existsSync(outWebp)) {
           return reject(err || new Error('Konversi WebP gagal'));
         }
-        const webpBuf = fs.readFileSync(outWebp);
-        resolve(webpBuf);
+        resolve(fs.readFileSync(outWebp));
       } finally {
         try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
       }

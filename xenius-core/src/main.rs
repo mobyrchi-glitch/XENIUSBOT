@@ -1,5 +1,5 @@
 use ab_glyph::{FontRef, PxScale};
-use axum::{extract::State, routing::post, Json, Router};
+use axum::{extract::DefaultBodyLimit, extract::State, routing::post, Json, Router};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use chrono::Local;
 use dashmap::DashMap;
@@ -744,6 +744,8 @@ async fn process_wa_event(state: Arc<AppState>, raw_json: String) {
                     "mediaBase64": m_b64,
                     "caption": txt,
                     "ptt": item.get("ptt").and_then(|v| v.as_bool()).unwrap_or(false),
+                    "fileName": item.get("fileName").and_then(|v| v.as_str()).unwrap_or("file.bin"),
+                    "mimetype": item.get("mimetype").and_then(|v| v.as_str()).unwrap_or("application/octet-stream"),
                     "audioBase64": item.get("audioBase64").and_then(|v| v.as_str()).unwrap_or(""),
                     "audioSeconds": item.get("audioSeconds").and_then(|v| v.as_u64()).unwrap_or(1),
                     "audioMimetype": item.get("audioMimetype").and_then(|v| v.as_str()).unwrap_or("audio/ogg; codecs=opus")
@@ -802,6 +804,7 @@ async fn main() {
 
     let app = Router::new()
         .route("/action", post(handle_action))
+        .layer(DefaultBodyLimit::max(100 * 1024 * 1024))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:8766")

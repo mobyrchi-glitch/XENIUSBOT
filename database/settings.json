@@ -1,5 +1,5 @@
 {
-  "menuVariant": "v2",
+  "menuVariant": "v19",
   "botName": "XENIUS AI",
   "ownerName": "ARYA FIRMANSYAH",
   "publicMode": true,
@@ -7,7 +7,9 @@
   "redeemCodes": {},
   "banned": {},
   "bannedGroups": {},
-  "extraOwners": [],
+  "extraOwners": [
+    "6285967047312"
+  ],
   "disabled": [],
   "apiKeys": {},
   "autoRead": false,

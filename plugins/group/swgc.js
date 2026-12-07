@@ -114,7 +114,7 @@ module.exports = [
         });
         const json = await res.json().catch(() => ({}));
         if (!res.ok || !json.ok) {
-          throw new Error(json.error || 'Pastikan bot tergabung di grup dan memiliki izin kirim status grup.');
+          throw new Error(json.error || `HTTP ${res.status}: ${JSON.stringify(json)}` || 'Pastikan bot tergabung di grup dan memiliki izin kirim status grup.');
         }
 
         await reply('✅ Berhasil mengunggah *Status WhatsApp Group (SWGC)*!');
