@@ -855,6 +855,89 @@ func WaExecAction(payloadC *C.char) *C.char {
 		markSent(resp.ID)
 		return jsonOK(nil)
 
+	case "sendWebviewCarousel":
+		target := parseJID(getStr(p, "jid"))
+		rawCards, ok := p["cards"].([]interface{})
+		if !ok || len(rawCards) == 0 {
+			return jsonErr("cards wajib diisi")
+		}
+		var cards []*waE2E.InteractiveMessage
+		for _, cItem := range rawCards {
+			cm, ok := cItem.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			rawImg, err := base64.StdEncoding.DecodeString(getStr(cm, "imageBase64"))
+			if err != nil || len(rawImg) == 0 {
+				continue
+			}
+			up, err := client.Upload(ctx, rawImg, whatsmeow.MediaImage)
+			if err != nil {
+				continue
+			}
+			imgMsg := &waE2E.ImageMessage{
+				URL: proto.String(up.URL), DirectPath: proto.String(up.DirectPath),
+				MediaKey: up.MediaKey, FileEncSHA256: up.FileEncSHA256,
+				FileSHA256: up.FileSHA256, FileLength: proto.Uint64(uint64(len(rawImg))),
+				Mimetype: proto.String("image/jpeg"),
+			}
+			btnText := getStr(cm, "buttonText")
+			btnUrl := getStr(cm, "buttonUrl")
+			wvParams := fmt.Sprintf("{\"display_text\":%q,\"url\":%q,\"webview_presentation\":\"full\"}", btnText, btnUrl)
+			cards = append(cards, &waE2E.InteractiveMessage{
+				Header: &waE2E.InteractiveMessage_Header{
+					Title:              proto.String(getStr(cm, "title")),
+					HasMediaAttachment: proto.Bool(true),
+					Media:              &waE2E.InteractiveMessage_Header_ImageMessage{ImageMessage: imgMsg},
+				},
+				Body:   &waE2E.InteractiveMessage_Body{Text: proto.String(getStr(cm, "body"))},
+				Footer: &waE2E.InteractiveMessage_Footer{Text: proto.String(getStr(cm, "footer"))},
+				InteractiveMessage: &waE2E.InteractiveMessage_NativeFlowMessage_{
+					NativeFlowMessage: &waE2E.InteractiveMessage_NativeFlowMessage{
+						Buttons: []*waE2E.InteractiveMessage_NativeFlowMessage_NativeFlowButton{
+							{Name: proto.String("open_webview"), ButtonParamsJSON: proto.String(wvParams)},
+						},
+					},
+				},
+			})
+		}
+		if len(cards) == 0 {
+			return jsonErr("Tidak ada kartu valid")
+		}
+		msg := &waE2E.Message{
+			InteractiveMessage: &waE2E.InteractiveMessage{
+				Header: &waE2E.InteractiveMessage_Header{Title: proto.String(""), HasMediaAttachment: proto.Bool(false)},
+				Body:   &waE2E.InteractiveMessage_Body{Text: proto.String(getStr(p, "body"))},
+				Footer: &waE2E.InteractiveMessage_Footer{Text: proto.String(getStr(p, "footer"))},
+				InteractiveMessage: &waE2E.InteractiveMessage_CarouselMessage_{
+					CarouselMessage: &waE2E.InteractiveMessage_CarouselMessage{
+						Cards:            cards,
+						MessageVersion:   proto.Int32(1),
+						CarouselCardType: waE2E.InteractiveMessage_CarouselMessage_HSCROLL_CARDS.Enum(),
+					},
+				},
+			},
+		}
+		bizNodes := []waBinary.Node{
+			{
+				Tag: "biz",
+				Content: []waBinary.Node{
+					{
+						Tag:   "interactive",
+						Attrs: waBinary.Attrs{"type": "native_flow", "v": "1"},
+						Content: []waBinary.Node{
+							{Tag: "native_flow", Attrs: waBinary.Attrs{"v": "9", "name": "mixed"}},
+						},
+					},
+				},
+			},
+		}
+		resp, err := client.SendMessage(ctx, target, msg, whatsmeow.SendRequestExtra{AdditionalNodes: &bizNodes})
+		if err != nil {
+			return jsonErr("SendMessage webview carousel gagal: " + err.Error())
+		}
+		markSent(resp.ID)
+		return jsonOK(map[string]interface{}{"id": resp.ID})
 	case "sendWebviewCard":
 		target := parseJID(getStr(p, "jid"))
 		imgB64 := getStr(p, "imageBase64")
