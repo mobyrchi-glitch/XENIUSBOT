@@ -412,7 +412,7 @@ function buildPlayerHtml(id, meta) {
 
 function spawnTunnel(port) {
   if (state.cfProc && !state.cfProc.killed) return;
-  const cf = spawn('cloudflared', ['tunnel', '--url', `http://127.0.0.1:${port}`]);
+  const cf = spawn('cloudflared', ['tunnel', '--protocol', 'http2', '--heartbeat-interval', '10s', '--retries', '10', '--url', `http://127.0.0.1:${port}`]);
   state.cfProc = cf;
   cf.on('error', () => { state.cfProc = null; });
   cf.stderr.on('data', (chunk) => {
@@ -426,14 +426,76 @@ function spawnTunnel(port) {
   });
 }
 
-async function ensureTunnelReady(maxWaitMs = 15000) {
-  if (state.publicBaseUrl) return state.publicBaseUrl;
-  if (state.port && !state.cfProc) spawnTunnel(state.port);
+function spawnSshFallbackTunnel(port) {
+  return new Promise((resolve) => {
+    let resolved = false;
+    const ssh = spawn('ssh', [
+      '-o', 'StrictHostKeyChecking=no',
+      '-o', 'UserKnownHostsFile=/dev/null',
+      '-o', 'ServerAliveInterval=15',
+      '-o', 'ExitOnForwardFailure=yes',
+      '-R', `80:127.0.0.1:${port}`,
+      'nokey@localhost.run'
+    ]);
+    state.cfProc = ssh;
+
+    const handleOut = (chunk) => {
+      const m = String(chunk).match(/https:\/\/[a-z0-9-]+\.lhr\.life/i);
+      if (m && !resolved) {
+        resolved = true;
+        state.publicBaseUrl = m[0];
+        resolve(m[0]);
+      }
+    };
+
+    ssh.stdout.on('data', handleOut);
+    ssh.stderr.on('data', handleOut);
+    ssh.on('error', () => { if (!resolved) { resolved = true; resolve(''); } });
+    ssh.on('exit', () => {
+      if (state.cfProc === ssh) {
+        state.cfProc = null;
+        state.publicBaseUrl = '';
+      }
+      if (!resolved) { resolved = true; resolve(''); }
+    });
+
+    setTimeout(() => {
+      if (!resolved) { resolved = true; resolve(''); }
+    }, 10000);
+  });
+}
+
+async function ensureTunnelReady(maxWaitMs = 12000) {
+  if (state.publicBaseUrl && state.cfProc && !state.cfProc.killed && state.cfProc.exitCode === null) {
+    return state.publicBaseUrl;
+  }
+
+  try { require('child_process').execSync('pkill -9 -f "cloudflared tunnel" 2>/dev/null || true'); } catch (_) {}
+  if (state.cfProc) {
+    try { state.cfProc.kill('SIGKILL'); } catch (_) {}
+    state.cfProc = null;
+  }
+  state.publicBaseUrl = '';
+
+  // 1. Coba cloudflared maksimal 10 detik
+  if (state.port) spawnTunnel(state.port);
   const start = Date.now();
   while (Date.now() - start < maxWaitMs) {
-    if (state.publicBaseUrl) return state.publicBaseUrl;
+    if (state.publicBaseUrl) {
+      await new Promise(r => setTimeout(r, 2500));
+      return state.publicBaseUrl;
+    }
     await new Promise(r => setTimeout(r, 500));
   }
+
+  // 2. Jika cloudflared lambat / terblokir jaringan seluler, beralih ke localhost.run SSH tunnel
+  try { require('child_process').execSync('pkill -9 -f "cloudflared tunnel" 2>/dev/null || true'); } catch (_) {}
+  state.cfProc = null;
+  if (state.port) {
+    const sshUrl = await spawnSshFallbackTunnel(state.port);
+    if (sshUrl) return sshUrl;
+  }
+
   return '';
 }
 
@@ -445,6 +507,8 @@ function startPlayerServer() {
     try {
       const u = new URL(req.url, `http://127.0.0.1:${state.port}`);
       const parts = u.pathname.split('/').filter(Boolean);
+
+      if (parts[0] === 'ping') { res.writeHead(200, { 'Content-Type': 'text/plain' }); return res.end('ok'); }
 
       if (parts[0] === 'watch' && parts[1]) {
         const meta = state.streams.get(parts[1]);
@@ -561,7 +625,7 @@ module.exports = [
       await reply(`🎬 Menyiapkan *Anime Stream UI* untuk *${query}* Ep *${epNum}*...`);
 
       try {
-        const tunnelBase = await ensureTunnelReady(15000);
+        const tunnelBase = await ensureTunnelReady(25000);
         if (!tunnelBase) {
           throw new Error('Tunnel cloudflared belum terhubung. Cek koneksi internet Termux lalu coba lagi.');
         }
