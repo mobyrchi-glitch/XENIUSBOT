@@ -23,3 +23,7 @@ xenius-core/target/
 session/
 auth/
 .env
+
+plugins/owner/vps_config.json
+plugins/owner/qris_merchant.png
+*.bak*
