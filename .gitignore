@@ -28,3 +28,12 @@ plugins/owner/vps_config.json
 plugins/owner/qris_merchant.png
 *.bak*
 plugins/maker/.topdf_queue/
+plugins/owner/eggvps_config.json
+plugins/owner/.tvps_sockets/
+panel/panel_config.json
+panel/panel.log
+panel/panel.pid
+auth_info*/
+*.bak.*
+database/mangahentai_cache/
+nh_openapi.json
